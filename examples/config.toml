@@ -1,0 +1,75 @@
+# tasuki configuration example. Copy to ~/.config/tasuki/config.toml of the
+# user that runs tasuki. Paths may start with "~/". Secrets never go in this
+# file, only where they are; each secret file must be chmod 600.
+
+[github]
+# Organization the scale sets are registered with.
+url = "https://github.com/your-org"
+runner_group = "default"
+# GitHub App with organization permission "Self-hosted runners: Read and
+# write" and repository permission "Metadata: Read-only", installed on the
+# organization.
+app_client_id = "Iv23xxxxxxxxxxxxxxxx"
+app_installation_id = 12345678
+app_private_key_path = "~/.config/tasuki/github-app.pem"
+
+[host]
+# macOS allows at most 2 macOS VMs at once; this is the host-wide cap.
+max_macos_vms = 2
+# Prefix of VM (and runner) names. tasuki deletes leftover VMs named
+# "<prefix>-<pool>-<6 hex digits>", never anything else.
+vm_name_prefix = "tasuki"
+# No new VM starts while the Tart volume has less free space than this.
+min_free_disk_gb = 60
+# tart_path = "/path/to/tart"      # default: $PATH, then `mise which tart`
+
+# How tasuki logs in to VMs (see "Image contract" in the README).
+ssh_private_key_path = "~/.config/tasuki/vm_ed25519"
+ssh_user = "admin"
+runner_dir = "~/actions-runner"    # in the VM
+set_hostname = true                # rename each VM after its VM name
+
+# Virtualization.framework needs the login keychain of the user that starts
+# VMs to be unlocked. For a LaunchDaemon, store that keychain's password in
+# a file only that user can read; tasuki unlocks the keychain on start.
+keychain_password_path = "~/.config/tasuki/keychain-password"
+# keychain_path = "~/Library/Keychains/login.keychain-db"
+
+state_dir = "~/.local/state/tasuki"   # control socket and instance lock
+log_format = "text"                   # or "json"
+log_level = "info"
+log_file = "~/Library/Logs/tasuki/tasuki.log"   # default: stderr
+log_max_size_mb = 10
+log_keep = 5
+
+# Timeouts (Go durations).
+clone_timeout = "5m"
+boot_timeout = "5m"          # boot until SSH logins work
+runner_start_timeout = "3m"  # runner launched until it is connected
+idle_timeout = "10m"         # connected runner without a job
+teardown_timeout = "2m"
+
+# One [[pool]] per VM image. Its name is the scale set name and the value
+# workflows use in `runs-on:`.
+[[pool]]
+name = "macos-26-xcode-26.6"
+image = "xcode-26.6"        # local Tart VM to clone for every job
+cpu = 4                     # 0 or unset: keep the image's setting
+memory_gb = 8
+max_runners = 2             # default: host.max_macos_vms
+min_idle = 0                # VMs kept booted and waiting for jobs; with several
+                            # pools the sum must stay below max_macos_vms
+max_job_duration = "6h"     # the VM is stopped 15 minutes after this
+# labels = ["xcode-26"]     # extra runs-on labels
+
+  # Optional: share a host directory into the VM. macOS guests see it at
+  # "/Volumes/My Shared Files/<name>". Read-only unless read_only = false.
+  # [[pool.dir]]
+  # name = "spm-cache"
+  # host_path = "~/tasuki-cache/spm"
+
+[[pool]]
+name = "macos-15-xcode-16.4"
+image = "xcode-16.4"
+cpu = 4
+memory_gb = 8

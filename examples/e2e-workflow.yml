@@ -1,0 +1,70 @@
+# Example end-to-end check for a tasuki host. Copy it to
+# .github/workflows/ in a private test repository; the pool names match
+# examples/config.toml. It runs only when started by hand (Actions tab, or
+# `gh workflow run tasuki-e2e.yml -f target=both -f copies=2`), so pushing it
+# never leaves a job queued. More copies than the host has slots (2)
+# exercises queueing.
+name: tasuki-e2e
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Which pools to test
+        type: choice
+        options: [both, macos-26-xcode-26.6, macos-15-xcode-16.4]
+        default: both
+      copies:
+        description: Jobs per pool (more than the host's 2 slots exercises queueing)
+        type: choice
+        options: ["1", "2", "3"]
+        default: "1"
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: "probe (${{ matrix.pool }}, ${{ matrix.n }})"
+    strategy:
+      fail-fast: false
+      matrix:
+        pool: ${{ fromJSON(inputs.target == 'both' && '["macos-26-xcode-26.6","macos-15-xcode-16.4"]' || format('["{0}"]', inputs.target)) }}
+        n: ${{ fromJSON(inputs.copies == '3' && '[1,2,3]' || (inputs.copies == '2' && '[1,2]' || '[1]')) }}
+    runs-on: ${{ matrix.pool }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Environment
+        run: |
+          echo "runner: $RUNNER_NAME ($(whoami)@$(hostname))"
+          sw_vers
+          xcodebuild -version
+          xcode-select -p
+          xcrun simctl runtime list 2>&1 | head -5
+          df -h /System/Volumes/Data
+          ls -la
+
+      - name: Build a small Swift package for iOS devices
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          mkdir -p "$work/Sources/Lib/Media.xcassets/Dot.colorset"
+          cd "$work"
+          cat > Package.swift <<'EOF'
+          // swift-tools-version:5.9
+          import PackageDescription
+          let package = Package(name: "Lib", platforms: [.iOS(.v17), .macOS(.v14)],
+            products: [.library(name: "Lib", targets: ["Lib"])],
+            targets: [.target(name: "Lib", resources: [.process("Media.xcassets")])])
+          EOF
+          cat > Sources/Lib/Lib.swift <<'EOF'
+          import SwiftUI
+          public struct Hello: View { public init() {}; public var body: some View { Text("hi") } }
+          EOF
+          echo '{"info":{"author":"xcode","version":1}}' > Sources/Lib/Media.xcassets/Contents.json
+          echo '{"colors":[{"color":{"color-space":"srgb","components":{"red":"1.000","green":"0.000","blue":"0.000","alpha":"1.000"}},"idiom":"universal"}],"info":{"author":"xcode","version":1}}' \
+            > Sources/Lib/Media.xcassets/Dot.colorset/Contents.json
+          xcodebuild -scheme Lib -destination 'generic/platform=iOS' -derivedDataPath dd build -quiet
+          echo "iOS device build OK"

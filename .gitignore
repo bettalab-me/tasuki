@@ -1,0 +1,19 @@
+# Build output
+/bin/
+/dist/
+
+# Local config and secrets (never commit)
+*.pem
+*.key
+/config.local.toml
+.env
+
+# Go
+*.test
+*.out
+coverage.*
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

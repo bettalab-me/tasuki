@@ -1,0 +1,139 @@
+package config
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+const sample = `
+[github]
+url = "https://github.com/example-org"
+app_client_id = "Iv23example"
+app_installation_id = 42
+app_private_key_path = "/keys/app.pem"
+
+[host]
+ssh_private_key_path = "/keys/vm_ed25519"
+keychain_password_path = "/keys/keychain-password"
+
+[[pool]]
+name = "macos-26-xcode-26.6"
+image = "xcode-26.6"
+cpu = 4
+memory_gb = 8
+
+  [[pool.dir]]
+  name = "spm-cache"
+  host_path = "/cache/spm"
+
+[[pool]]
+name = "macos-15-xcode-16.4"
+image = "xcode-16.4"
+max_runners = 1
+max_job_duration = "2h"
+`
+
+func TestParseDefaults(t *testing.T) {
+	c, err := Parse([]byte(sample))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := c.Host
+	if h.MaxMacOSVMs != 2 || h.VMNamePrefix != "tasuki" || h.SSHUser != "admin" || h.MinFreeDiskGB != 60 {
+		t.Errorf("host defaults: %+v", h)
+	}
+	if h.KeychainPath == "" || !strings.HasSuffix(h.KeychainPath, "Library/Keychains/login.keychain-db") {
+		t.Errorf("keychain path default: %q", h.KeychainPath)
+	}
+	if h.IdleTimeout.Duration != 10*time.Minute || h.BootTimeout.Duration != 5*time.Minute {
+		t.Errorf("timeouts: %+v", h)
+	}
+	if !h.ShouldSetHostname() {
+		t.Error("set_hostname should default to true")
+	}
+	p0, p1 := c.Pools[0], c.Pools[1]
+	if p0.MaxRunners != 2 || p0.MaxJobDuration.Duration != 6*time.Hour {
+		t.Errorf("pool 0 defaults: %+v", p0)
+	}
+	if !p0.Dirs[0].IsReadOnly() {
+		t.Error("dirs should default to read-only")
+	}
+	if p1.MaxRunners != 1 || p1.MaxJobDuration.Duration != 2*time.Hour {
+		t.Errorf("pool 1: %+v", p1)
+	}
+	if c.GitHub.RunnerGroup != "default" {
+		t.Errorf("runner group: %q", c.GitHub.RunnerGroup)
+	}
+}
+
+func TestParseErrors(t *testing.T) {
+	cases := []struct {
+		name, edit, want string
+	}{
+		{"unknown key", `max_macos_vms = 2`, "max_macos_vm"},
+		{"too many VMs", `max_macos_vms = 3`, "max_macos_vms must be between 1 and 2"},
+		{"image looks like a runner VM", `image = "tasuki-something"`, "must not start with"},
+		{"bad pool name", `name = "has space"`, "name must be"},
+		{"bad runner dir", `runner_dir = "~/a b"`, "runner_dir"},
+		{"bad duration", `idle_timeout = "soon"`, "idle_timeout"},
+		{"max runners above host", `max_runners = 3`, "max_runners must be between"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var src string
+			switch tc.name {
+			case "unknown key":
+				src = strings.Replace(sample, "[host]", "[host]\nmax_macos_vm = 2", 1)
+			case "too many VMs", "bad runner dir", "bad duration":
+				src = strings.Replace(sample, "[host]", "[host]\n"+tc.edit, 1)
+			case "image looks like a runner VM":
+				src = strings.Replace(sample, `image = "xcode-26.6"`, tc.edit, 1)
+			case "bad pool name":
+				src = strings.Replace(sample, `name = "macos-26-xcode-26.6"`, tc.edit, 1)
+			case "max runners above host":
+				src = strings.Replace(sample, "max_runners = 1", tc.edit, 1)
+			}
+			_, err := Parse([]byte(src))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got %v, want error containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestDuplicateSlug(t *testing.T) {
+	src := strings.Replace(sample, `name = "macos-15-xcode-16.4"`, `name = "macos-26-xcode-26-6"`, 1)
+	if _, err := Parse([]byte(src)); err == nil || !strings.Contains(err.Error(), "clash") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestSlug(t *testing.T) {
+	for in, want := range map[string]string{
+		"macos-26-xcode-26.6": "macos-26-xcode-26-6",
+		"Mac_OS..15":          "mac-os-15",
+		"x":                   "x",
+	} {
+		if got := Slug(in); got != want {
+			t.Errorf("Slug(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestExampleConfigParses(t *testing.T) {
+	if _, err := Load("../../examples/config.toml"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStandbysMustLeaveASlot(t *testing.T) {
+	src := strings.Replace(sample, "cpu = 4", "cpu = 4\nmin_idle = 2", 1)
+	if _, err := Parse([]byte(src)); err == nil || !strings.Contains(err.Error(), "min_idle add up") {
+		t.Fatalf("got %v", err)
+	}
+	src = strings.Replace(sample, "cpu = 4", "cpu = 4\nmin_idle = 1", 1)
+	if _, err := Parse([]byte(src)); err != nil {
+		t.Fatalf("one standby with two pools should be fine: %v", err)
+	}
+}
