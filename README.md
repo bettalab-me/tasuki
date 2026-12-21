@@ -206,7 +206,10 @@ in `state_dir` that only its owner can open. The config file defaults to
   included, one line per log record.
 - **Update tasuki**: run `tasuki drain -wait`, then
   `scripts/install-binary.sh --restart`. The restart is a SIGTERM; launchd
-  starts the new binary.
+  starts the new binary, and the script waits until it answers. Right after
+  an update, macOS may refuse the first start with a "Launch Constraint
+  Violation" (the binary is ad-hoc signed and has changed); launchd starts
+  it again 30 seconds later, and that works.
 - **Before a reboot or macOS update**: run `tasuki drain -wait`. With
   FileVault on, the disk must be unlocked after a reboot before anything
   starts; `sudo fdesetup authrestart` unlocks it once for a planned reboot.

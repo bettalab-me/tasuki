@@ -39,7 +39,21 @@ if [[ ${1:-} == --restart ]]; then
   # the new binary. Use `tasuki drain -wait` first to let jobs finish.
   if pid=$(sudo -n -u "$user" -H pgrep -x -u "$user" tasuki); then
     sudo -n -u "$user" -H kill -TERM $pid
-    echo "sent SIGTERM to tasuki (pid $pid); launchd will start the new binary"
+    echo "sent SIGTERM to tasuki (pid $pid); waiting for launchd to start the new binary"
+    # Right after an update, macOS may refuse the first start (the launch
+    # constraint still names the previous binary; the log says "Launch
+    # Constraint Violation"). launchd tries again after ThrottleInterval
+    # (30 s) and that start works, so this can take a minute.
+    for _ in $(seq 1 80); do
+      sleep 3
+      if line=$(sudo -n -u "$user" -H "$dest_dir/tasuki" status 2>/dev/null | head -1) &&
+        [[ $line == *"$version"* ]]; then
+        echo "running: $line"
+        exit 0
+      fi
+    done
+    echo "the new tasuki did not answer within 4 minutes; see its logs and \`launchctl print system/<label>\`" >&2
+    exit 1
   else
     echo "tasuki is not running"
   fi
