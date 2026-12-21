@@ -44,6 +44,9 @@ func NewDialer(keyPath, user string) (*Dialer, error) {
 	return &Dialer{user: user, signer: signer}, nil
 }
 
+// PublicKey is the public half of the key the dialer logs in with.
+func (d *Dialer) PublicKey() ssh.PublicKey { return d.signer.PublicKey() }
+
 // Conn is an SSH connection to one VM.
 type Conn struct {
 	client *ssh.Client
@@ -132,6 +135,12 @@ func (c *Conn) Output(ctx context.Context, cmd string) (string, error) {
 	var out bytes.Buffer
 	err := c.run(ctx, cmd, nil, &out, &out)
 	return strings.TrimSpace(out.String()), err
+}
+
+// Run runs a command with stdin (may be nil), sending its stdout and stderr
+// to out. A non-zero exit status is an *ssh.ExitError.
+func (c *Conn) Run(ctx context.Context, cmd string, stdin io.Reader, out io.Writer) error {
+	return c.run(ctx, cmd, stdin, out, out)
 }
 
 func (c *Conn) run(ctx context.Context, cmd string, stdin io.Reader, stdout, stderr io.Writer) error {

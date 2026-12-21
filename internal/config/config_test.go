@@ -137,3 +137,70 @@ func TestStandbysMustLeaveASlot(t *testing.T) {
 		t.Fatalf("one standby with two pools should be fine: %v", err)
 	}
 }
+
+const recipesOnly = `
+[github]
+url = "https://github.com/example-org"
+app_client_id = "Iv23example"
+app_installation_id = 42
+app_private_key_path = "/keys/app.pem"
+
+[host]
+ssh_private_key_path = "/keys/vm_ed25519"
+log_file = "/logs/tasuki/tasuki.log"
+
+[recipes]
+git_url = "git@github.com:example-org/ci-images.git"
+git_ssh_key_path = "/keys/recipes"
+
+[recipes.bases]
+"xcode-26.6" = "xcode-26.6-2027-01"
+`
+
+func TestRecipes(t *testing.T) {
+	c, err := Parse([]byte(recipesOnly))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := c.Recipes
+	if r == nil || r.GitBranch != "main" || r.Subdir != "recipes" || r.LogDir != "/logs/tasuki/builds" ||
+		r.PollInterval.Duration != 2*time.Minute || r.MaxBuildTime.Duration != time.Hour {
+		t.Fatalf("recipes defaults: %+v", r)
+	}
+	if r.Bases["xcode-26.6"] != "xcode-26.6-2027-01" {
+		t.Errorf("bases: %v", r.Bases)
+	}
+
+	for _, tc := range []struct{ from, to, want string }{
+		{`git_url = "git@github.com:example-org/ci-images.git"`, `local_dir = "relative"`, "local_dir must be an absolute path"},
+		{`git_ssh_key_path = "/keys/recipes"`, `local_dir = "/srv/recipes"`, "only one of git_url and local_dir"},
+		{`"xcode-26.6" = "xcode-26.6-2027-01"`, `"xcode-26.6" = "tasuki-x"`, "must not start with"},
+		{`[recipes.bases]
+"xcode-26.6" = "xcode-26.6-2027-01"`, ``, "at least one base image"},
+		{`git_ssh_key_path = "/keys/recipes"`, `subdir = "../elsewhere"`, "subdir"},
+		{`git_ssh_key_path = "/keys/recipes"`, `git_branch = "-x"`, "git_branch"},
+		{`git_ssh_key_path = "/keys/recipes"`, `poll_interval = "1s"`, "poll_interval"},
+	} {
+		src := strings.Replace(recipesOnly, tc.from, tc.to, 1)
+		if _, err := Parse([]byte(src)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%q -> %q: got %v, want %q", tc.from, tc.to, err, tc.want)
+		}
+	}
+
+	noPools := recipesOnly[:strings.Index(recipesOnly, "[recipes]")]
+	if _, err := Parse([]byte(noPools)); err == nil || !strings.Contains(err.Error(), "at least one [[pool]]") {
+		t.Errorf("a config without pools and recipes: got %v", err)
+	}
+}
+
+func TestStandbysLeaveASlotForRecipes(t *testing.T) {
+	src := strings.Replace(recipesOnly, "[recipes]", `[[pool]]
+name = "p"
+image = "xcode-26.6"
+min_idle = 2
+
+[recipes]`, 1)
+	if _, err := Parse([]byte(src)); err == nil || !strings.Contains(err.Error(), "min_idle add up") {
+		t.Fatalf("got %v", err)
+	}
+}

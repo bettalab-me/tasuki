@@ -14,6 +14,7 @@ import (
 
 	"github.com/actions/scaleset"
 
+	"github.com/bettalab-me/tasuki/internal/builder"
 	"github.com/bettalab-me/tasuki/internal/config"
 	"github.com/bettalab-me/tasuki/internal/control"
 	"github.com/bettalab-me/tasuki/internal/ghapi"
@@ -55,7 +56,8 @@ type daemon struct {
 	log     *slog.Logger
 	started time.Time
 	sched   *scheduler.Scheduler
-	pools   []*pool.Pool
+	pools   []*pool.Pool   // from the config file
+	recipes *recipeManager // nil without [recipes]
 
 	mu       sync.Mutex
 	draining bool
@@ -99,14 +101,22 @@ func Run(ctx context.Context, cfg *config.Config, version string, log *slog.Logg
 		return err
 	}
 
+	if r := cfg.Recipes; r != nil && r.GitSSHKeyPath != "" {
+		if err := ghapi.CheckKeyFile(r.GitSSHKeyPath); err != nil {
+			return fmt.Errorf("recipes.git_ssh_key_path: %w", err)
+		}
+	}
+
 	client, err := ghapi.NewClient(cfg.GitHub, version, log)
 	if err != nil {
 		return err
 	}
 	// The network may not be up yet right after boot: keep trying.
 	var sets []*scaleset.RunnerScaleSet
+	var groupID int
 	err = retry(ctx, log, "register scale sets", func() error {
-		groupID, err := ghapi.RunnerGroupID(ctx, client, cfg.GitHub.RunnerGroup)
+		var err error
+		groupID, err = ghapi.RunnerGroupID(ctx, client, cfg.GitHub.RunnerGroup)
 		if err != nil {
 			return err
 		}
@@ -140,20 +150,13 @@ func Run(ctx context.Context, cfg *config.Config, version string, log *slog.Logg
 			return 0, err
 		}
 		// Every running VM takes capacity except this process's own runner
-		// VMs, which already hold slots. That includes leftovers cleanup
-		// could not stop.
+		// and build VMs, which already hold slots. That includes leftovers
+		// cleanup could not stop.
 		n := 0
-	vms:
 		for _, v := range vms {
-			if !v.Running {
-				continue
+			if v.Running && !d.owns(v.Name) {
+				n++
 			}
-			for _, p := range d.pools {
-				if p.Has(v.Name) {
-					continue vms
-				}
-			}
-			n++
 		}
 		return n, nil
 	}, log.With("component", "scheduler"))
@@ -180,6 +183,78 @@ func Run(ctx context.Context, cfg *config.Config, version string, log *slog.Logg
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	var wg sync.WaitGroup
+	recipesDone := make(chan struct{})
+	if rc := cfg.Recipes; rc != nil {
+		b := &builder.Builder{
+			Driver:        driver,
+			Launcher:      launcher,
+			Scheduler:     d.sched,
+			AuthorizedKey: builder.AuthorizedKey(dialer.PublicKey()),
+			SSHUser:       h.SSHUser,
+			RunnerDir:     h.RunnerDir,
+			LogDir:        rc.LogDir,
+			Log:           log.With("component", "builder"),
+		}
+		deps := recipeDeps{
+			sync: gitSource(*rc, h.StateDir),
+			ensureSet: func(ctx context.Context, pc config.Pool) (int, error) {
+				set, err := ghapi.EnsureScaleSet(ctx, client, groupID, pc, log)
+				if err != nil {
+					return 0, err
+				}
+				return set.ID, nil
+			},
+			startPool: func(pc config.Pool, id int) recipePool {
+				p := pool.New(pool.Options{
+					Pool:       pc,
+					Host:       h,
+					ScaleSetID: id,
+					API:        client,
+					Remover:    janitor,
+					NewSession: func(ctx context.Context) (pool.Session, error) {
+						return client.MessageSessionClient(ctx, id, host)
+					},
+					Scheduler: d.sched,
+					Launcher:  launcher,
+					Log:       log,
+				})
+				pctx, cancel := context.WithCancel(runCtx)
+				done := make(chan struct{})
+				// In wg too, so tasuki does not exit before the listener has
+				// closed its message session (GitHub refuses a new session
+				// for a while otherwise).
+				wg.Add(1)
+				go func() { defer wg.Done(); defer close(done); p.Run(pctx) }()
+				return &runningPool{Pool: p, cancel: cancel, done: done}
+			},
+			stopPool: func(rp recipePool) {
+				p := rp.(*runningPool)
+				p.cancel()
+				<-p.done
+				sctx, cancel := context.WithTimeout(context.Background(), ShutdownTimeout)
+				defer cancel()
+				if err := p.Shutdown(sctx); err != nil {
+					log.Error("recipe pool did not shut down cleanly", "pool", p.Name(), "error", err)
+				}
+			},
+			deleteSet: client.DeleteRunnerScaleSet,
+			list:      driver.List,
+			stamp:     vm.Stamp,
+			imageTime: vm.ModTime,
+			deleteVM: func(ctx context.Context, name string) error {
+				// A build VM left by a crash may still be running.
+				_ = driver.Stop(ctx, name, 2*time.Second)
+				return driver.Delete(ctx, name)
+			},
+			build:    b.Build,
+			building: b.Has,
+		}
+		extra := []string{builder.AuthorizedKey(dialer.PublicKey()), h.SSHUser, h.RunnerDir}
+		d.recipes = newRecipeManager(*rc, h, cfg.Pools, extra, deps, log)
+		go func() { defer close(recipesDone); d.recipes.Run(ctx) }()
+	} else {
+		close(recipesDone)
+	}
 	wg.Add(1)
 	go func() { defer wg.Done(); d.sched.Run(runCtx, 15*time.Second) }()
 	wg.Add(1)
@@ -198,10 +273,13 @@ func Run(ctx context.Context, cfg *config.Config, version string, log *slog.Logg
 
 	<-ctx.Done()
 	log.Info("shutting down: stopping runner VMs")
+	if d.recipes != nil {
+		d.recipes.SetDraining(true) // no new VMs or builds from recipe pools meanwhile
+	}
 	sctx, cancel := context.WithTimeout(context.Background(), ShutdownTimeout)
 	defer cancel()
 	var swg sync.WaitGroup
-	for _, p := range d.pools {
+	shutdown := func(p *pool.Pool) {
 		swg.Add(1)
 		go func() {
 			defer swg.Done()
@@ -209,6 +287,20 @@ func Run(ctx context.Context, cfg *config.Config, version string, log *slog.Logg
 				log.Error("pool did not shut down cleanly", "pool", p.Name(), "error", err)
 			}
 		}()
+	}
+	for _, p := range d.pools {
+		shutdown(p)
+	}
+	// The recipe manager stops adding pools and cleans up a running build
+	// first; then its pools are shut down too.
+	select {
+	case <-recipesDone:
+	case <-sctx.Done():
+	}
+	if d.recipes != nil {
+		for _, rp := range d.recipes.Pools() {
+			shutdown(rp.(*runningPool).Pool)
+		}
 	}
 	swg.Wait()
 	stop()
@@ -236,6 +328,23 @@ func checkImages(ctx context.Context, d *vm.Tart, pools []config.Pool) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// runningPool is a recipe pool with its listener goroutine.
+type runningPool struct {
+	*pool.Pool
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+// owns reports whether vmName is a runner or build VM of this process.
+func (d *daemon) owns(vmName string) bool {
+	for _, p := range d.pools {
+		if p.Has(vmName) {
+			return true
+		}
+	}
+	return d.recipes != nil && d.recipes.Has(vmName)
 }
 
 func retry(ctx context.Context, log *slog.Logger, what string, fn func() error) error {
@@ -268,6 +377,9 @@ func (d *daemon) SetDraining(on bool) {
 	for _, p := range d.pools {
 		p.SetDraining(on)
 	}
+	if d.recipes != nil {
+		d.recipes.SetDraining(on)
+	}
 }
 
 func (d *daemon) Status() control.Status {
@@ -289,6 +401,13 @@ func (d *daemon) Status() control.Status {
 	st.RunningVMs = len(st.Scheduler.Held)
 	for _, p := range d.pools {
 		st.Pools = append(st.Pools, p.Snapshot())
+	}
+	if d.recipes != nil {
+		for _, p := range d.recipes.Pools() {
+			st.Pools = append(st.Pools, p.Snapshot())
+		}
+		st.Recipes = d.recipes.Status()
+		st.Builds = d.recipes.Builds()
 	}
 	return st
 }

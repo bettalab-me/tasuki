@@ -9,6 +9,9 @@ VMs on a single Apple Silicon Mac, using GitHub's official
 - Each **pool** (one VM image, such as "macOS 26 + Xcode 26.6") is registered
   as one scale set; workflows pick it with `runs-on: <pool name>`.
 - Every job gets a fresh clone of the image, which is deleted after the job.
+- Optionally, pools come from **image recipes** in a Git repository: a
+  `recipe.toml` and a `setup.sh` on top of a base image. tasuki builds the
+  image itself and creates the pool; pushing a change rebuilds it.
 - A host-wide cap keeps the number of concurrent macOS VMs within Apple's
   limit of 2. Requests from all pools wait in one first-come, first-served
   queue.
@@ -78,6 +81,88 @@ An image (a local Tart VM, or an OCI image already in Tart's cache) must:
 `vanilla` images, plus Xcode, the runner and the public key, meet this
 contract.
 
+## Image recipes
+
+Recipes let people who cannot log in to the Mac get their own images. A
+recipe is a directory in a Git repository (or a local directory):
+
+```
+recipes/
+  app-foo/
+    recipe.toml
+    setup.sh
+    Brewfile        # any other files are copied along
+```
+
+```toml
+# recipe.toml
+base = "xcode-26.6"       # one of recipes.bases in tasuki's config
+cpu = 4                   # optional; default: the base image's setting
+memory_gb = 8             # optional
+max_runners = 1           # optional; default: host.max_macos_vms
+max_job_duration = "2h"   # optional; default 6h
+setup_timeout = "30m"     # optional; default and limit: recipes.max_build_time
+```
+
+`setup.sh` runs once, in a VM cloned from the base, as `ssh_user` (with
+passwordless `sudo` in Cirrus Labs' images), from a directory holding the
+recipe's files. Whatever it leaves behind is in every VM of the pool. The
+directory name, here `app-foo`, becomes the pool: workflows use
+`runs-on: app-foo`.
+
+tasuki fetches the repository every `poll_interval` and for each recipe:
+
+1. creates its scale set (and listens for jobs at once; they wait until the
+   image is ready),
+2. builds the image, one build at a time, taking a host slot like a job does:
+   clone the base, copy the recipe in, run `setup.sh`, then **seal** the
+   image (only `ssh_user` may log in over SSH, only with tasuki's key, never
+   with a password; the runner is in `runner_dir`), shut it down, and check
+   that a clone of it boots and answers. If `setup.sh` changed the SSH
+   configuration in a way the seal cannot override, the build fails,
+3. switches the pool to the new image.
+
+It rebuilds when the recipe's files change, when the base image is rebuilt
+(even under the same name), or when tasuki's key changes. Until a new image
+is ready, the pool keeps the previous one. A failed build is retried after
+10 minutes, then less and less often, or at once when the recipe changes;
+`tasuki status` shows the error and the path of the build log (logs are in
+`recipes.log_dir`). A recipe that becomes invalid keeps its last good image.
+When a recipe is deleted, its pool takes no new jobs, goes away once its
+running jobs are done, and its scale set is deleted. (A recipe that is
+broken when tasuki starts gets no pool until it is fixed; its image is
+kept.) Images nobody uses are
+deleted after 15 minutes.
+
+Images are named `<vm_name_prefix>-recipe.<recipe>.<hash>`, where
+`<recipe>` is the recipe name in lowercase with `-` for other characters.
+They are full local VMs, but APFS clones of the base, so they only take the
+disk space their changes need.
+
+`setup.sh` must not leave background processes running that keep its output
+open: the build then waits until `setup_timeout` and fails.
+
+Recipe names must not be used by other scale sets in the same runner group
+(from another host or tool): tasuki takes over a scale set with the recipe's
+name and deletes it when the recipe is removed.
+
+**Trust.** A recipe runs code only inside a VM, like a job does, so anyone
+you let run jobs can also be allowed to write recipes. Host-side work
+(fetching, cloning, sealing, checking) is tasuki's own. Recipe files may not
+be symbolic links, so a recipe cannot copy files from the host into an image.
+Do not put secrets in recipes: images are shared by every job of the pool.
+Bases must be local VMs that follow the image contract and allow
+passwordless `sudo` for `ssh_user`; tasuki checks the contract again after
+`setup.sh`. With `local_dir`, only trusted users may write to that
+directory.
+
+Fetching uses `git`. For a private repository, give tasuki a read-only
+[deploy key](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/managing-deploy-keys)
+(`recipes.git_ssh_key_path`, `chmod 600`). The host key is trusted on first
+use and kept in `state_dir/known_hosts` (`tasuki check` also records it
+there). See the `[recipes]` section of
+[examples/config.toml](examples/config.toml).
+
 ## Setup
 
 The examples use a dedicated standard user called `runner` that runs tasuki
@@ -103,10 +188,10 @@ and owns the Tart VMs. Any unprivileged user works.
 | Command | What it does |
 |---|---|
 | `tasuki run` | Serves jobs in the foreground. launchd runs this. |
-| `tasuki status [-json]` | Shows pools, runner VMs, slots, recent errors and free disk. |
+| `tasuki status [-json]` | Shows pools, runner VMs, slots, recipes and their builds, recent errors and free disk. |
 | `tasuki drain [-wait]` | Stops starting VMs and stops idle ones; running jobs finish. |
 | `tasuki resume` | Undoes `drain`. |
-| `tasuki check` | Checks the config, keys, keychain, Tart, images, disk and GitHub. Changes nothing. |
+| `tasuki check` | Checks the config, keys, keychain, Tart, images, recipes, disk and GitHub. Changes nothing (except remembering the recipes Git host's key). |
 | `tasuki cleanup` | Deletes leftover runner VMs, but only while tasuki is stopped. tasuki also does this itself on every start. |
 | `tasuki version` | Prints the version. |
 
@@ -126,7 +211,10 @@ in `state_dir` that only its owner can open. The config file defaults to
   FileVault on, the disk must be unlocked after a reboot before anything
   starts; `sudo fdesetup authrestart` unlocks it once for a planned reboot.
 - **New image**: build it, change `image` in the config, then restart tasuki
-  (`drain -wait` first).
+  (`drain -wait` first). For recipe bases, point `recipes.bases` at the new
+  image and restart; recipe images are rebuilt on it.
+- **Disk**: each image is a full VM. Keep an eye on `tasuki status` (free
+  disk); no VM or build starts below `min_free_disk_gb`.
 - **If tasuki dies**: launchd restarts it. On start, it deletes the runner VMs
   the previous process left behind and removes their runner registrations.
   Jobs that were running on those VMs fail and can be re-run.

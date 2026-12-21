@@ -20,9 +20,10 @@ const MaxMacOSVMs = 2
 
 // Config is the whole configuration file.
 type Config struct {
-	GitHub GitHub `toml:"github"`
-	Host   Host   `toml:"host"`
-	Pools  []Pool `toml:"pool"`
+	GitHub  GitHub   `toml:"github"`
+	Host    Host     `toml:"host"`
+	Pools   []Pool   `toml:"pool"`
+	Recipes *Recipes `toml:"recipes"`
 
 	// Path is the file the configuration was read from.
 	Path string `toml:"-"`
@@ -74,6 +75,23 @@ type Pool struct {
 	MinIdle        int      `toml:"min_idle"`
 	MaxJobDuration Duration `toml:"max_job_duration"`
 	Dirs           []Dir    `toml:"dir"`
+}
+
+// Recipes turns image recipes into pools. Each directory <subdir>/<name>/
+// with a recipe.toml and a setup.sh becomes the pool <name>, served from an
+// image tasuki builds by running setup.sh on one of the base images. The
+// recipes come from a Git repository (git_url) or a local directory
+// (local_dir).
+type Recipes struct {
+	GitURL        string            `toml:"git_url"`
+	GitBranch     string            `toml:"git_branch"`
+	GitSSHKeyPath string            `toml:"git_ssh_key_path"`
+	LocalDir      string            `toml:"local_dir"`
+	Subdir        string            `toml:"subdir"`
+	PollInterval  Duration          `toml:"poll_interval"`
+	MaxBuildTime  Duration          `toml:"max_build_time"`
+	LogDir        string            `toml:"log_dir"`
+	Bases         map[string]string `toml:"bases"` // name recipes use -> local Tart VM
 }
 
 // Dir is a host directory shared into the VM (mounted by macOS guests under
@@ -202,6 +220,24 @@ func (c *Config) applyDefaults() error {
 	defDur(&h.IdleTimeout, 10*time.Minute)
 	defDur(&h.TeardownTimeout, 2*time.Minute)
 
+	if r := c.Recipes; r != nil {
+		if r.GitURL != "" && r.GitBranch == "" {
+			r.GitBranch = "main"
+		}
+		if r.Subdir == "" {
+			r.Subdir = "recipes"
+		}
+		defDur(&r.PollInterval, 2*time.Minute)
+		defDur(&r.MaxBuildTime, time.Hour)
+		if r.LogDir == "" {
+			if h.LogFile != "" {
+				r.LogDir = filepath.Join(filepath.Dir(h.LogFile), "builds")
+			} else {
+				r.LogDir = filepath.Join(h.StateDir, "builds")
+			}
+		}
+	}
+
 	for i := range c.Pools {
 		p := &c.Pools[i]
 		if p.MaxRunners == 0 {
@@ -216,6 +252,13 @@ func (c *Config) applyDefaults() error {
 		&h.KeychainPath, &h.KeychainPasswordPath, &h.StateDir, &h.LogFile} {
 		if *s, err = ExpandHome(*s); err != nil {
 			return err
+		}
+	}
+	if r := c.Recipes; r != nil {
+		for _, s := range []*string{&r.GitSSHKeyPath, &r.LocalDir, &r.LogDir} {
+			if *s, err = ExpandHome(*s); err != nil {
+				return err
+			}
 		}
 	}
 	for i := range c.Pools {
@@ -253,6 +296,7 @@ var (
 	dirNameRe   = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 	sshUserRe   = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
 	runnerDirRe = regexp.MustCompile(`^[A-Za-z0-9_./~-]+$`)
+	branchRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$`)
 )
 
 // Validate checks the (defaulted) configuration.
@@ -320,17 +364,21 @@ func (c *Config) Validate() error {
 		}
 	}
 
-	if len(c.Pools) == 0 {
-		bad("at least one [[pool]] is required")
+	if len(c.Pools) == 0 && c.Recipes == nil {
+		bad("at least one [[pool]] (or a [recipes] section) is required")
 	}
-	// Standby VMs hold slots. With several pools, leave at least one slot
-	// that standbys never take, or another pool's jobs could wait forever.
+	if c.Recipes != nil {
+		c.validateRecipes(bad)
+	}
+	// Standby VMs hold slots. With several pools (recipes make pools and
+	// build images too), leave at least one slot that standbys never take,
+	// or other jobs and builds could wait forever.
 	idle := 0
 	for _, p := range c.Pools {
 		idle += p.MinIdle
 	}
-	if len(c.Pools) > 1 && idle >= h.MaxMacOSVMs {
-		bad("the pools' min_idle add up to %d; with several pools it must stay below host.max_macos_vms (%d)", idle, h.MaxMacOSVMs)
+	if (len(c.Pools) > 1 || c.Recipes != nil) && idle >= h.MaxMacOSVMs {
+		bad("the pools' min_idle add up to %d; with several pools or with recipes it must stay below host.max_macos_vms (%d)", idle, h.MaxMacOSVMs)
 	}
 	seen := map[string]bool{}
 	slugs := map[string]string{}
@@ -390,6 +438,53 @@ func (c *Config) Validate() error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (c *Config) validateRecipes(bad func(string, ...any)) {
+	r, h := c.Recipes, c.Host
+	switch {
+	case r.GitURL == "" && r.LocalDir == "":
+		bad("recipes: set git_url or local_dir")
+	case r.GitURL != "" && r.LocalDir != "":
+		bad("recipes: set only one of git_url and local_dir")
+	}
+	if r.GitURL != "" && strings.HasPrefix(r.GitURL, "-") {
+		bad("recipes.git_url is not valid")
+	}
+	if r.GitBranch != "" && !branchRe.MatchString(r.GitBranch) {
+		bad("recipes.git_branch %q is not a valid branch name", r.GitBranch)
+	}
+	if r.GitSSHKeyPath != "" && r.GitURL == "" {
+		bad("recipes.git_ssh_key_path needs recipes.git_url")
+	}
+	if r.LocalDir != "" && !filepath.IsAbs(r.LocalDir) {
+		bad("recipes.local_dir must be an absolute path (or start with ~/)")
+	}
+	if !filepath.IsLocal(r.Subdir) {
+		bad("recipes.subdir must be a relative path inside the repository")
+	}
+	if r.PollInterval.Duration < 10*time.Second {
+		bad("recipes.poll_interval must be at least 10s")
+	}
+	if r.MaxBuildTime.Duration < time.Minute {
+		bad("recipes.max_build_time must be at least 1m")
+	}
+	if !filepath.IsAbs(r.LogDir) {
+		bad("recipes.log_dir must be an absolute path (or start with ~/)")
+	}
+	if len(r.Bases) == 0 {
+		bad("recipes.bases must name at least one base image")
+	}
+	for name, img := range r.Bases {
+		if !poolNameRe.MatchString(name) {
+			bad("recipes.bases: name %q is not valid", name)
+		}
+		if img == "" {
+			bad("recipes.bases.%s: image is required", name)
+		} else if strings.HasPrefix(img, h.VMNamePrefix+"-") {
+			bad("recipes.bases.%s: image %q must not start with %q", name, img, h.VMNamePrefix+"-")
+		}
+	}
 }
 
 // Slug turns a pool name into the lowercase form used inside VM names.

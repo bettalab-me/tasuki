@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -125,6 +126,10 @@ func (m *fakeMachine) RunRunner(ctx context.Context, jit string, ev guest.Runner
 		return ctx.Err()
 	}
 }
+
+func (m *fakeMachine) Exec(context.Context, string, io.Reader, io.Writer) error { return nil }
+
+func (m *fakeMachine) PowerOff(context.Context) error { return nil }
 
 func (m *fakeMachine) Destroy(context.Context) error {
 	m.once.Do(func() {
@@ -549,5 +554,51 @@ func TestLateJobCompletedDoesNotBootAnotherVM(t *testing.T) {
 	case m2 := <-l.booted:
 		t.Fatalf("booted %s for a job that already ran", m2.Name())
 	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestNoVMsUntilThePoolHasAnImage(t *testing.T) {
+	sched := scheduler.New(2, nil, nil)
+	l, api := newLauncher(), &fakeAPI{}
+	p := newTestPool(t, "recipe", sched, l, api, func(o *Options) { o.Pool.Image = "" })
+
+	scale(t, p, stats(1))
+	time.Sleep(50 * time.Millisecond)
+	if n := len(p.Snapshot().Runners); n != 0 {
+		t.Fatalf("%d runners started without an image", n)
+	}
+
+	pc := p.o.Pool
+	pc.Image = "built-image"
+	pc.Name = "ignored"
+	p.Update(pc)
+	m := waitBoot(t, l)
+	if m.spec.Image != "built-image" {
+		t.Errorf("booted image %q", m.spec.Image)
+	}
+	if p.Name() != "recipe" {
+		t.Errorf("Update renamed the pool to %q", p.Name())
+	}
+}
+
+func TestImageIsReadWhenTheSlotIsGranted(t *testing.T) {
+	sched := scheduler.New(1, nil, nil)
+	held, err := sched.Acquire(context.Background(), "someone else")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, api := newLauncher(), &fakeAPI{}
+	p := newTestPool(t, "recipe", sched, l, api, func(o *Options) { o.Pool.Image = "old" })
+	scale(t, p, stats(1))
+	eventually(t, "runner waits for a slot", func() bool {
+		rs := p.Snapshot().Runners
+		return len(rs) == 1 && rs[0].State == StateWaiting
+	})
+	pc := p.o.Pool
+	pc.Image = "new"
+	p.Update(pc)
+	held.Release()
+	if m := waitBoot(t, l); m.spec.Image != "new" {
+		t.Errorf("booted image %q, want the image set while waiting", m.spec.Image)
 	}
 }

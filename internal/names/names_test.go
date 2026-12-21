@@ -44,3 +44,25 @@ func TestSlotMAC(t *testing.T) {
 		t.Fatalf("SlotMAC: %s %s", SlotMAC(0), SlotMAC(1))
 	}
 }
+
+func TestRecipeImageNames(t *testing.T) {
+	img := RecipeImage("tasuki", "App_Foo", "1a2b3c4d5e6f")
+	if img != "tasuki-recipe.app-foo.1a2b3c4d5e6f" {
+		t.Errorf("RecipeImage = %q", img)
+	}
+	for _, n := range []string{img, img + BuildSuffix, img + VerifySuffix} {
+		if !IsRecipeImage("tasuki", n) {
+			t.Errorf("IsRecipeImage(%q) = false", n)
+		}
+		if IsManaged("tasuki", n) {
+			t.Errorf("IsManaged(%q) = true: cleanup would delete an image", n)
+		}
+	}
+	// A runner VM of a pool named "recipe" is not an image.
+	if IsRecipeImage("tasuki", VMName("tasuki", "recipe")) {
+		t.Error("runner VM taken for a recipe image")
+	}
+	if IsRecipeImage("tasuki", "xcode-26.6") {
+		t.Error("base image taken for a recipe image")
+	}
+}

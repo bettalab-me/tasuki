@@ -179,6 +179,52 @@ func (t *Tart) Stop(ctx context.Context, name string, timeout time.Duration) err
 	return err
 }
 
+// Rename renames a local VM.
+func (t *Tart) Rename(ctx context.Context, from, to string) error {
+	_, err := t.run(ctx, "rename", from, to)
+	return err
+}
+
+// Stamp returns a string that changes whenever the local VM is recreated or
+// its disk or settings are written: the size and modification time of its
+// config and disk files. It is how tasuki notices that a base image was
+// rebuilt under the same name.
+func Stamp(name string) (string, error) {
+	var parts []string
+	for _, f := range []string{"config.json", "disk.img"} {
+		st, err := statVMFile(name, f)
+		if err != nil {
+			return "", err
+		}
+		parts = append(parts, fmt.Sprintf("%s:%d:%d", f, st.Size(), st.ModTime().UnixNano()))
+	}
+	return strings.Join(parts, ","), nil
+}
+
+// ModTime returns when the local VM's disk was last written.
+func ModTime(name string) (time.Time, error) {
+	st, err := statVMFile(name, "disk.img")
+	if err != nil {
+		return time.Time{}, err
+	}
+	return st.ModTime(), nil
+}
+
+func statVMFile(name, file string) (os.FileInfo, error) {
+	home, err := tartHome()
+	if err != nil {
+		return nil, err
+	}
+	if name == "" || strings.ContainsAny(name, "/\\") || name == "." || name == ".." {
+		return nil, fmt.Errorf("not a local VM name: %q", name)
+	}
+	st, err := os.Stat(filepath.Join(home, "vms", name, file))
+	if err != nil {
+		return nil, fmt.Errorf("local VM %s: %w", name, err)
+	}
+	return st, nil
+}
+
 // Delete removes a local VM.
 func (t *Tart) Delete(ctx context.Context, name string) error {
 	_, err := t.run(ctx, "delete", name)
@@ -261,17 +307,25 @@ func (t *tailBuffer) String() string {
 // FreeBytes returns the space available to the user on the volume that holds
 // Tart's VMs ($TART_HOME, or ~/.tart).
 func FreeBytes() (uint64, error) {
-	dir := os.Getenv("TART_HOME")
-	if dir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return 0, err
-		}
-		dir = filepath.Join(home, ".tart")
+	dir, err := tartHome()
+	if err != nil {
+		return 0, err
 	}
 	var st syscall.Statfs_t
 	if err := syscall.Statfs(dir, &st); err != nil {
 		return 0, fmt.Errorf("statfs %s: %w", dir, err)
 	}
 	return st.Bavail * uint64(st.Bsize), nil
+}
+
+// tartHome is where Tart keeps its VMs: $TART_HOME, or ~/.tart.
+func tartHome() (string, error) {
+	if dir := os.Getenv("TART_HOME"); dir != "" {
+		return dir, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".tart"), nil
 }

@@ -73,3 +73,23 @@ name = "macos-15-xcode-16.4"
 image = "xcode-16.4"
 cpu = 4
 memory_gb = 8
+
+# Optional: pools made from image recipes (see "Image recipes" in the
+# README). Each <subdir>/<name>/ with a recipe.toml and a setup.sh in the
+# repository becomes the pool <name>, with an image tasuki builds.
+# [recipes]
+# git_url = "git@github.com:your-org/ci-images.git"
+# git_branch = "main"
+# git_ssh_key_path = "~/.config/tasuki/recipes-deploy-key"  # read-only deploy key
+# # local_dir = "/path/to/a/directory"   # instead of git_url
+# subdir = "recipes"
+# poll_interval = "2m"
+# max_build_time = "1h"                  # limit for setup.sh
+# # log_dir = "~/Library/Logs/tasuki/builds"   # default: next to log_file
+#
+# # The base images recipes may start from: name used in recipe.toml =
+# # local Tart VM. Point a name at a newly built image to move every recipe
+# # on it (their images are rebuilt).
+# [recipes.bases]
+# "xcode-26.6" = "xcode-26.6"
+# "xcode-16.4" = "xcode-16.4"

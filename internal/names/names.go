@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"regexp"
+	"strings"
 
 	"github.com/bettalab-me/tasuki/internal/config"
 )
@@ -39,6 +40,33 @@ func VMName(prefix, pool string) string {
 func IsManaged(prefix, name string) bool {
 	re := regexp.MustCompile(`^` + regexp.QuoteMeta(prefix) + `-[a-z0-9]+(-[a-z0-9]+)*-[0-9a-f]{6}$`)
 	return len(name) <= maxLen && re.MatchString(name)
+}
+
+// Images built from recipes are named "<prefix>-recipe.<recipe slug>.<hash>",
+// for example "tasuki-recipe.app-foo.1a2b3c4d5e6f". While an image is built
+// and checked, the VMs involved carry the suffixes ".build" and ".verify".
+// The dots keep these names apart from runner VM names, which never contain
+// one.
+const (
+	BuildSuffix  = ".build"
+	VerifySuffix = ".verify"
+)
+
+// RecipeImagePrefix is the start of every image name of the recipe.
+func RecipeImagePrefix(prefix, recipe string) string {
+	return prefix + "-recipe." + config.Slug(recipe) + "."
+}
+
+// RecipeImage returns the name of the image built from a recipe whose
+// inputs hash to hash.
+func RecipeImage(prefix, recipe, hash string) string {
+	return RecipeImagePrefix(prefix, recipe) + hash
+}
+
+// IsRecipeImage reports whether name is an image built from a recipe, or a
+// VM left over from building or checking one.
+func IsRecipeImage(prefix, name string) bool {
+	return strings.HasPrefix(name, prefix+"-recipe.")
 }
 
 // SlotMAC returns the fixed MAC address for a host slot. It is locally

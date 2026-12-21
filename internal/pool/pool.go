@@ -96,8 +96,9 @@ type Options struct {
 
 // Pool is safe for concurrent use.
 type Pool struct {
-	o   Options
-	log *slog.Logger
+	name string  // o.Pool.Name, which never changes; readable without mu
+	o    Options // o.Pool changes with Update: read it with mu held
+	log  *slog.Logger
 
 	mu           sync.Mutex
 	runners      map[string]*runner
@@ -153,6 +154,7 @@ func New(o Options) *Pool {
 		o.IdleGrace = time.Minute
 	}
 	return &Pool{
+		name:    o.Pool.Name,
 		o:       o,
 		log:     o.Log.With("pool", o.Pool.Name),
 		runners: map[string]*runner{},
@@ -160,7 +162,7 @@ func New(o Options) *Pool {
 }
 
 // Name is the pool (and scale set) name.
-func (p *Pool) Name() string { return p.o.Pool.Name }
+func (p *Pool) Name() string { return p.name }
 
 // Run listens for jobs until ctx ends, reconnecting after errors. Runner VMs
 // keep going when Run returns; call Shutdown to stop them.
@@ -210,7 +212,7 @@ func (p *Pool) listenOnce(ctx context.Context) error {
 	p.session, p.lis = sess, l
 	l.SetMaxRunners(p.capacityLocked()) // drain/resume may have changed since New
 	p.mu.Unlock()
-	p.log.Info("listening for jobs", "scale_set_id", p.o.ScaleSetID, "runs_on", p.o.Pool.Name)
+	p.log.Info("listening for jobs", "scale_set_id", p.o.ScaleSetID, "runs_on", p.name)
 
 	err = l.Run(ctx, p)
 
@@ -293,7 +295,7 @@ func repoName(j scaleset.JobMessageBase) string {
 
 // evaluateLocked starts or cancels runners so that the number of runners
 // matches min(max_runners, min_idle + jobs assigned to this scale set), or
-// zero while draining.
+// zero while draining or while the pool has no image yet.
 func (p *Pool) evaluateLocked() {
 	if p.stopped {
 		return
@@ -303,7 +305,7 @@ func (p *Pool) evaluateLocked() {
 		assigned = p.stats.TotalAssignedJobs
 	}
 	desired := min(p.o.Pool.MaxRunners, p.o.Pool.MinIdle+assigned)
-	if p.draining {
+	if p.draining || p.o.Pool.Image == "" {
 		desired = 0
 	}
 
@@ -365,7 +367,7 @@ func (p *Pool) spawnLocked() {
 	now := time.Now()
 	ctx, cancel := context.WithCancelCause(context.Background())
 	r := &runner{
-		name:    names.VMName(p.o.Host.VMNamePrefix, p.o.Pool.Name),
+		name:    names.VMName(p.o.Host.VMNamePrefix, p.name),
 		state:   StateWaiting,
 		since:   now,
 		created: now,
@@ -383,32 +385,35 @@ func (p *Pool) lifecycle(ctx context.Context, r *runner) {
 	defer p.wg.Done()
 	log := p.log.With("vm", r.name)
 
-	slot, err := p.o.Scheduler.Acquire(ctx, p.o.Pool.Name)
+	slot, err := p.o.Scheduler.Acquire(ctx, p.name)
 	if err != nil {
 		p.finish(r, nil)
 		return
 	}
 	defer slot.Release()
 
+	// Read the settings only now: the image may have changed while this
+	// runner waited for its slot.
 	p.mu.Lock()
 	r.slot = slot.ID
-	if ctx.Err() == nil {
-		p.setStateLocked(r, StateBooting)
-	}
-	p.mu.Unlock()
-	if ctx.Err() != nil {
-		p.finish(r, nil)
-		return
-	}
-
-	m, err := p.o.Launcher.Boot(ctx, machine.Spec{
+	spec := machine.Spec{
 		Name:  r.name,
 		Image: p.o.Pool.Image,
 		Slot:  slot.ID,
 		CPU:   p.o.Pool.CPU,
 		MemGB: p.o.Pool.MemoryGB,
 		Dirs:  p.o.Pool.Dirs,
-	})
+	}
+	if ctx.Err() == nil && spec.Image != "" {
+		p.setStateLocked(r, StateBooting)
+	}
+	p.mu.Unlock()
+	if ctx.Err() != nil || spec.Image == "" {
+		p.finish(r, nil)
+		return
+	}
+
+	m, err := p.o.Launcher.Boot(ctx, spec)
 	if err != nil {
 		if ctx.Err() != nil {
 			p.finish(r, nil)
@@ -649,6 +654,26 @@ func (p *Pool) noteError(err error) {
 	p.lastErr, p.lastErrAt = err.Error(), time.Now()
 }
 
+// Update replaces the pool's settings, all but its name. Runner VMs that
+// already booted keep what they started with. An empty image stops new VMs
+// from starting until an image is set.
+func (p *Pool) Update(pc config.Pool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pc.Name = p.name
+	old := p.o.Pool
+	p.o.Pool = pc
+	if old.Image != pc.Image {
+		p.log.Info("pool image changed", "from", old.Image, "to", pc.Image)
+		// A new image deserves a fresh start.
+		p.failures, p.backoffUntil = 0, time.Time{}
+	}
+	if p.lis != nil {
+		p.lis.SetMaxRunners(p.capacityLocked())
+	}
+	p.evaluateLocked()
+}
+
 // SetDraining stops (or resumes) starting new VMs. Running jobs finish.
 func (p *Pool) SetDraining(on bool) {
 	p.mu.Lock()
@@ -658,11 +683,7 @@ func (p *Pool) SetDraining(on bool) {
 	}
 	p.draining = on
 	if p.lis != nil {
-		if on {
-			p.lis.SetMaxRunners(0)
-		} else {
-			p.lis.SetMaxRunners(p.o.Pool.MaxRunners)
-		}
+		p.lis.SetMaxRunners(p.capacityLocked())
 	}
 	p.log.Info("draining changed", "draining", on)
 	p.evaluateLocked()

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"strings"
 	"time"
@@ -27,6 +28,9 @@ type Spec struct {
 	CPU   int
 	MemGB int
 	Dirs  []config.Dir
+	// KeepHostname skips renaming the VM (for build VMs, whose name would
+	// otherwise end up in the image).
+	KeepHostname bool
 }
 
 // Machine is a booted VM that answers over SSH.
@@ -34,6 +38,12 @@ type Machine interface {
 	Name() string
 	// RunRunner starts the runner and blocks until it exits.
 	RunRunner(ctx context.Context, jitConfig string, ev guest.RunnerEvents) error
+	// Exec runs a shell command in the VM as the SSH user, with stdin (may
+	// be nil), and sends its output to out.
+	Exec(ctx context.Context, cmd string, stdin io.Reader, out io.Writer) error
+	// PowerOff shuts the VM down cleanly and waits until it has stopped.
+	// The VM is kept (used when building an image).
+	PowerOff(ctx context.Context) error
 	// Destroy stops and deletes the VM. Safe to call more than once.
 	Destroy(ctx context.Context) error
 }
@@ -118,7 +128,7 @@ func (t *Tart) Boot(ctx context.Context, spec Spec) (Machine, error) {
 	m.conn = conn
 	log.Info("VM is up", "ip", ip, "slot", spec.Slot, "took", time.Since(begin).Round(100*time.Millisecond).String())
 
-	if h.ShouldSetHostname() {
+	if h.ShouldSetHostname() && !spec.KeepHostname {
 		if err := conn.SetHostname(ctx, spec.Name); err != nil {
 			log.Warn("could not set the VM's hostname", "error", err)
 		}
@@ -217,6 +227,59 @@ func (m *tartMachine) RunRunner(ctx context.Context, jit string, ev guest.Runner
 		return vmExited(m.proc, errors.New("VM stopped while the runner was running"))
 	}
 	return err
+}
+
+func (m *tartMachine) Exec(ctx context.Context, cmd string, stdin io.Reader, out io.Writer) error {
+	rctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-m.proc.Done():
+			cancel()
+		case <-rctx.Done():
+		}
+	}()
+	err := m.conn.Run(rctx, cmd, stdin, out)
+	if ctx.Err() == nil && rctx.Err() != nil {
+		return vmExited(m.proc, errors.New("VM stopped while running a command"))
+	}
+	return err
+}
+
+// PowerOff asks macOS to shut down and waits for the VM to stop, so that
+// everything written in the guest is on disk. If the guest does not stop
+// in time, Tart stops it.
+func (m *tartMachine) PowerOff(ctx context.Context) error {
+	// Shut down in the background so the SSH session returns at once.
+	sctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	out, err := m.conn.Output(sctx, `sudo -n true && { (sleep 1; sudo -n /sbin/shutdown -h now) </dev/null >/dev/null 2>&1 & }`)
+	cancel()
+	if err != nil {
+		m.log.Warn("could not shut the guest down; stopping the VM", "error", err, "output", out)
+	}
+	m.conn.Close()
+	wait := 3 * time.Minute
+	if err != nil {
+		wait = 0
+	}
+	select {
+	case <-m.proc.Done():
+		return nil
+	case <-time.After(wait):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := m.t.Driver.Stop(ctx, m.name, time.Minute); err != nil {
+		return fmt.Errorf("stop VM %s: %w", m.name, err)
+	}
+	select {
+	case <-m.proc.Done():
+		return nil
+	case <-time.After(30 * time.Second):
+		return fmt.Errorf("VM %s did not stop", m.name)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Destroy stops the VM (it is thrown away, so there is no graceful shutdown

@@ -32,8 +32,41 @@ type Status struct {
 	MinFreeGB   int              `json:"min_free_disk_gb"`
 	Scheduler   scheduler.Status `json:"scheduler"`
 	Pools       []pool.Status    `json:"pools"`
+	Recipes     *RecipesStatus   `json:"recipes,omitempty"`
 	RunningVMs  int              `json:"running_vms"`
+	Builds      int              `json:"builds"`
 	GeneratedAt time.Time        `json:"generated_at"`
+}
+
+// RecipesStatus describes the recipe pools.
+type RecipesStatus struct {
+	Source    string         `json:"source"`
+	Revision  string         `json:"revision,omitempty"`
+	LastSync  *time.Time     `json:"last_sync,omitempty"`
+	SyncError string         `json:"sync_error,omitempty"`
+	Recipes   []RecipeStatus `json:"recipes"`
+	// Invalid lists recipe directories that are not used, and why.
+	Invalid map[string]string `json:"invalid,omitempty"`
+}
+
+// RecipeStatus is one recipe and its pool's image.
+type RecipeStatus struct {
+	Name          string     `json:"name"`
+	Base          string     `json:"base"`
+	Image         string     `json:"image,omitempty"` // served now
+	Want          string     `json:"want,omitempty"`  // for the current recipe and base
+	WantError     string     `json:"want_error,omitempty"`
+	Building      bool       `json:"building"`
+	BuildingSince *time.Time `json:"building_since,omitempty"`
+	Removing      bool       `json:"removing"`
+	Failures      int        `json:"consecutive_failures"`
+	RetryAt       *time.Time `json:"retry_at,omitempty"`
+	LastError     string     `json:"last_error,omitempty"`
+	LastLog       string     `json:"last_log,omitempty"`
+	LastBuilt     *time.Time `json:"last_built,omitempty"`
+	// Invalid is set when the recipe's directory is broken now; the last
+	// good version is still served.
+	Invalid string `json:"invalid,omitempty"`
 }
 
 // Daemon is what the server needs from the running process.

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -15,8 +17,10 @@ import (
 	"github.com/bettalab-me/tasuki/internal/control"
 	"github.com/bettalab-me/tasuki/internal/daemon"
 	"github.com/bettalab-me/tasuki/internal/ghapi"
+	"github.com/bettalab-me/tasuki/internal/gitsync"
 	"github.com/bettalab-me/tasuki/internal/guest"
 	"github.com/bettalab-me/tasuki/internal/keychain"
+	"github.com/bettalab-me/tasuki/internal/recipe"
 	"github.com/bettalab-me/tasuki/internal/reconcile"
 	"github.com/bettalab-me/tasuki/internal/vm"
 )
@@ -71,6 +75,9 @@ func printStatus(st *control.Status) {
 		case p.BackoffUntil != nil:
 			state = "backoff until " + p.BackoffUntil.Local().Format("15:04:05")
 		}
+		if p.Image == "" {
+			state += ", no image yet"
+		}
 		if p.Draining {
 			state += ", draining"
 		}
@@ -96,11 +103,69 @@ func printStatus(st *control.Status) {
 		}
 	}
 	w.Flush()
+	if r := st.Recipes; r != nil {
+		printRecipes(now, r)
+	}
 	if len(errs) > 0 {
 		fmt.Println("\nrecent errors:")
 		for _, e := range errs {
 			fmt.Println("  " + e)
 		}
+	}
+}
+
+func printRecipes(now time.Time, r *control.RecipesStatus) {
+	fmt.Printf("\nrecipes from %s", r.Source)
+	if r.Revision != "" {
+		fmt.Printf(" at %.12s", r.Revision)
+	}
+	if r.LastSync != nil {
+		fmt.Printf(" (updated %s ago)", age(now, *r.LastSync))
+	}
+	fmt.Println()
+	if r.SyncError != "" {
+		fmt.Printf("  cannot update: %s\n", truncate(r.SyncError, 300))
+	}
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "RECIPE\tBASE\tSTATE\tIMAGE")
+	for _, rs := range r.Recipes {
+		state := "ready"
+		switch {
+		case rs.Removing:
+			state = "removing"
+		case rs.Building && rs.BuildingSince != nil:
+			state = "building for " + age(now, *rs.BuildingSince)
+		case rs.RetryAt != nil:
+			state = "failed, retry at " + rs.RetryAt.Local().Format("15:04")
+		case rs.WantError != "":
+			state = "waiting: " + rs.WantError
+		case rs.Image == "":
+			state = "no image yet"
+		case rs.Want != "" && rs.Want != rs.Image:
+			state = "update pending"
+		}
+		image := rs.Image
+		if image == "" {
+			image = "-"
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", rs.Name, rs.Base, state, image)
+	}
+	w.Flush()
+	for _, rs := range r.Recipes {
+		if rs.LastError != "" && rs.RetryAt != nil {
+			fmt.Printf("  %s: last build failed: %s\n    log: %s\n", rs.Name, truncate(rs.LastError, 200), rs.LastLog)
+		}
+		if rs.Invalid != "" {
+			fmt.Printf("  %s: the recipe is broken now (the last good version is used): %s\n", rs.Name, truncate(rs.Invalid, 200))
+		}
+	}
+	names := make([]string, 0, len(r.Invalid))
+	for n := range r.Invalid {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		fmt.Printf("  %s: not used: %s\n", n, truncate(r.Invalid[n], 200))
 	}
 }
 
@@ -138,15 +203,15 @@ func cmdDrain(args []string) error {
 	}
 	fmt.Println("draining: no new VMs will be started; running jobs finish. Undo with `tasuki resume`.")
 	for *wait {
-		n := 0
+		n := st.Builds
 		for _, p := range st.Pools {
 			n += len(p.Runners)
 		}
 		if n == 0 {
-			fmt.Println("no runner VMs left")
+			fmt.Println("no runner VMs or image builds left")
 			return nil
 		}
-		fmt.Printf("%s  %d runner VM(s) left\n", time.Now().Format("15:04:05"), n)
+		fmt.Printf("%s  %d runner VM(s) or image build(s) left\n", time.Now().Format("15:04:05"), n)
 		time.Sleep(10 * time.Second)
 		if st, err = c.Status(ctx); err != nil {
 			return err
@@ -277,6 +342,20 @@ func cmdCheck(args []string) error {
 					}
 				}
 			}
+			if r := cfg.Recipes; r != nil {
+				bases := make([]string, 0, len(r.Bases))
+				for b := range r.Bases {
+					bases = append(bases, b)
+				}
+				sort.Strings(bases)
+				for _, b := range bases {
+					if img := r.Bases[b]; have[img] {
+						ok("recipe base %s: image %s", b, img)
+					} else {
+						fail("recipe base %s: image %s not found in `tart list`", b, img)
+					}
+				}
+			}
 			if left, err := reconcile.Leftovers(ctx, driver, h.VMNamePrefix); err == nil && len(left) > 0 {
 				n := make([]string, len(left))
 				for i, v := range left {
@@ -285,6 +364,9 @@ func cmdCheck(args []string) error {
 				warn("runner VMs exist: %s", strings.Join(n, ", "))
 			}
 		}
+	}
+	if r := cfg.Recipes; r != nil {
+		checkRecipes(ctx, cfg, ok, warn, fail)
 	}
 	if free, err := vm.FreeBytes(); err != nil {
 		fail("disk: %v", err)
@@ -327,4 +409,50 @@ func cmdCheck(args []string) error {
 		return exitCode(1)
 	}
 	return nil
+}
+
+func checkRecipes(ctx context.Context, cfg *config.Config, ok, warn, fail func(string, ...any)) {
+	r, h := cfg.Recipes, cfg.Host
+	dir := r.LocalDir
+	if r.GitURL != "" {
+		if r.GitSSHKeyPath != "" {
+			if err := ghapi.CheckKeyFile(r.GitSSHKeyPath); err != nil {
+				fail("recipes: git key: %v", err)
+				return
+			}
+		}
+		repo := &gitsync.Repo{URL: r.GitURL, Branch: r.GitBranch, SSHKeyPath: r.GitSSHKeyPath,
+			KnownHostsPath: filepath.Join(h.StateDir, "known_hosts")}
+		if commit, err := repo.RemoteHead(ctx); err != nil {
+			fail("recipes: cannot read %s: %v", r.GitURL, err)
+		} else {
+			ok("recipes: %s branch %s is at %.12s", r.GitURL, r.GitBranch, commit)
+		}
+		dir = filepath.Join(h.StateDir, "recipes-checkout")
+	}
+	recipes, bad, err := recipe.Scan(filepath.Join(dir, r.Subdir))
+	switch {
+	case errors.Is(err, os.ErrNotExist) && r.GitURL != "":
+		warn("recipes: no checkout yet (tasuki fetches the recipes when it runs)")
+		return
+	case err != nil:
+		fail("recipes: %v", err)
+		return
+	}
+	names := make([]string, len(recipes))
+	for i, rc := range recipes {
+		names[i] = rc.Name
+		if _, known := r.Bases[rc.Base]; !known {
+			fail("recipe %s: base %q is not one of recipes.bases", rc.Name, rc.Base)
+		}
+	}
+	ok("recipes in %s: %d (%s)", filepath.Join(dir, r.Subdir), len(recipes), strings.Join(names, ", "))
+	badNames := make([]string, 0, len(bad))
+	for n := range bad {
+		badNames = append(badNames, n)
+	}
+	sort.Strings(badNames)
+	for _, n := range badNames {
+		warn("recipe %s is not valid: %v", n, bad[n])
+	}
 }
