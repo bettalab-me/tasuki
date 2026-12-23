@@ -191,11 +191,12 @@ and owns the Tart VMs. Any unprivileged user works.
 | `tasuki status [-json]` | Shows pools, runner VMs, slots, recipes and their builds, recent errors and free disk. |
 | `tasuki drain [-wait]` | Stops starting VMs and stops idle ones; running jobs finish. |
 | `tasuki resume` | Undoes `drain`. |
+| `tasuki hold [-name NAME] [-retry]` | Keeps a slot for a macOS VM that tasuki does not run (for example one of another user), ahead of waiting jobs, until stdin closes or Ctrl-C. See [docs/architecture.md](docs/architecture.md#holding-a-slot-for-another-vm). |
 | `tasuki check` | Checks the config, keys, keychain, Tart, images, recipes, disk and GitHub. Changes nothing (except remembering the recipes Git host's key). |
 | `tasuki cleanup` | Deletes leftover runner VMs, but only while tasuki is stopped. tasuki also does this itself on every start. |
 | `tasuki version` | Prints the version. |
 
-`status`, `drain` and `resume` talk to the running daemon over a Unix socket
+`status`, `drain`, `resume` and `hold` talk to the running daemon over a Unix socket
 in `state_dir` that only its owner can open. The config file defaults to
 `$TASUKI_CONFIG` or `~/.config/tasuki/config.toml`.
 

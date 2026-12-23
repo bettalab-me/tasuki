@@ -11,8 +11,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"time"
 
 	"github.com/bettalab-me/tasuki/internal/pool"
@@ -35,8 +37,26 @@ type Status struct {
 	Recipes     *RecipesStatus   `json:"recipes,omitempty"`
 	RunningVMs  int              `json:"running_vms"`
 	Builds      int              `json:"builds"`
+	Holds       []Hold           `json:"holds"`
 	GeneratedAt time.Time        `json:"generated_at"`
 }
+
+// Hold is a slot kept for a VM that tasuki does not run (`tasuki hold`).
+type Hold struct {
+	Name  string    `json:"name"`
+	Slot  int       `json:"slot"`
+	Since time.Time `json:"since"`
+}
+
+// HoldEvent is the line the hold endpoint sends once the slot is held.
+type HoldEvent struct {
+	Slot int `json:"slot"`
+}
+
+var holdName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$`)
+
+// ValidHoldName reports whether name may name a hold.
+func ValidHoldName(name string) bool { return holdName.MatchString(name) }
 
 // RecipesStatus describes the recipe pools.
 type RecipesStatus struct {
@@ -73,6 +93,9 @@ type RecipeStatus struct {
 type Daemon interface {
 	Status() Status
 	SetDraining(on bool)
+	// Hold waits, ahead of jobs, for a slot for a VM tasuki does not run.
+	// It fails only when ctx ends first. Call release exactly once.
+	Hold(ctx context.Context, name string) (slot int, release func(), err error)
 }
 
 // Serve listens on the socket in stateDir until ctx ends.
@@ -110,6 +133,37 @@ func Serve(ctx context.Context, stateDir string, d Daemon) error {
 		d.SetDraining(false)
 		writeJSON(w, d.Status())
 	})
+	// A hold lasts as long as the request: the response's status line goes
+	// out at once, one HoldEvent line once the slot is held, and the slot is
+	// released when the client hangs up or tasuki stops.
+	mux.HandleFunc("POST /hold", func(w http.ResponseWriter, r *http.Request) {
+		name := r.URL.Query().Get("name")
+		if !ValidHoldName(name) {
+			http.Error(w, "name: 1 to 64 letters, digits or ._:-, starting with a letter or digit", http.StatusBadRequest)
+			return
+		}
+		rc := http.NewResponseController(w)
+		hctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		defer context.AfterFunc(ctx, cancel)()
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.WriteHeader(http.StatusOK)
+		if err := rc.Flush(); err != nil {
+			return
+		}
+		slot, release, err := d.Hold(hctx, name)
+		if err != nil {
+			return
+		}
+		defer release()
+		if err := json.NewEncoder(w).Encode(HoldEvent{Slot: slot}); err != nil {
+			return
+		}
+		if err := rc.Flush(); err != nil {
+			return
+		}
+		<-hctx.Done()
+	})
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		<-ctx.Done()
@@ -134,21 +188,67 @@ func writeJSON(w http.ResponseWriter, v any) {
 
 // Client talks to a running tasuki.
 type Client struct {
-	http *http.Client
+	http   *http.Client
+	stream *http.Client // no timeout, for Hold
 }
 
 // NewClient returns a client for the socket in stateDir.
 func NewClient(stateDir string) *Client {
 	path := filepath.Join(stateDir, SocketName)
-	return &Client{http: &http.Client{
-		Timeout: 10 * time.Second,
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				var d net.Dialer
-				return d.DialContext(ctx, "unix", path)
-			},
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", path)
 		},
-	}}
+	}
+	return &Client{
+		http:   &http.Client{Timeout: 10 * time.Second, Transport: tr},
+		stream: &http.Client{Transport: tr},
+	}
+}
+
+// ErrHoldLost means the connection to tasuki ended before ctx did: tasuki
+// stopped or restarted, and the slot (or the place in the queue) is gone.
+var ErrHoldLost = errors.New("tasuki ended the hold (it stopped or restarted)")
+
+// Hold asks the running tasuki for a slot named name, ahead of waiting jobs.
+// It calls granted once the slot is held and keeps it until ctx ends, then
+// returns nil. It returns ErrNotRunning if tasuki does not answer, and
+// ErrHoldLost if tasuki goes away first.
+func (c *Client) Hold(ctx context.Context, name string, granted func(slot int)) error {
+	req, err := http.NewRequestWithContext(ctx, "POST", "http://tasuki/hold?name="+url.QueryEscape(name), nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.stream.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		var opErr *net.OpError
+		if errors.As(err, &opErr) {
+			return ErrNotRunning
+		}
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("POST /hold: %s: %s", resp.Status, b)
+	}
+	var ev HoldEvent
+	if err := json.NewDecoder(resp.Body).Decode(&ev); err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return ErrHoldLost
+	}
+	granted(ev.Slot)
+	_, _ = io.Copy(io.Discard, resp.Body)
+	if ctx.Err() != nil {
+		return nil
+	}
+	return ErrHoldLost
 }
 
 // ErrNotRunning means nothing answered on the socket.

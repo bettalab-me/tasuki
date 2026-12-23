@@ -42,7 +42,7 @@ Non-goals:
    |                          v                                   |
    |   per runner: tart clone -> tart run -> SSH -> run.sh -> delete
    |                                                              |
-   |   control socket (status / drain / resume)                   |
+   |   control socket (status / drain / resume / hold)            |
    +--------------------------------------------------------------+
 ```
 
@@ -56,7 +56,7 @@ scheduler** that hands out the two VM slots.
 
 | Package | Role |
 |---|---|
-| `cmd/tasuki` | Subcommands: `run`, `status`, `drain`, `resume`, `check`, `cleanup` |
+| `cmd/tasuki` | Subcommands: `run`, `status`, `drain`, `resume`, `hold`, `check`, `cleanup` |
 | `internal/config` | TOML config: strict parsing, defaults, validation |
 | `internal/daemon` | Wires everything together for `tasuki run`; instance lock; the recipe manager |
 | `internal/ghapi` | GitHub App client; creates or updates scale sets |
@@ -64,14 +64,14 @@ scheduler** that hands out the two VM slots.
 | `internal/gitsync` | Keeps a checkout of the recipes branch with `git` |
 | `internal/builder` | Builds one image from a recipe and seals it |
 | `internal/pool` | One scale set: listener, scaling decisions, runner lifecycle |
-| `internal/scheduler` | Host-wide VM slots, FIFO queue, VMs started by others |
+| `internal/scheduler` | Host-wide VM slots, FIFO queue (holds first), VMs started by others |
 | `internal/machine` | Boots a VM ready for a runner and destroys it |
 | `internal/vm` | Thin wrapper around the `tart` CLI |
 | `internal/guest` | SSH into a VM; starts the runner |
 | `internal/keychain` | Unlocks the login keychain (Virtualization.framework needs it) |
 | `internal/names` | VM names, and the rule for which VMs tasuki may delete |
 | `internal/reconcile` | Startup cleanup; the janitor that retries runner removals |
-| `internal/control` | HTTP over a Unix socket for `status`, `drain`, `resume` |
+| `internal/control` | HTTP over a Unix socket for `status`, `drain`, `resume`, `hold` |
 | `internal/logfile` | Size-rotated log file |
 
 ## A runner's life
@@ -147,12 +147,37 @@ The scheduler keeps that cap across all pools:
 - A freed slot goes to the request that has waited longest, whatever its
   pool.
 - Running Tart VMs that are not tasuki's (for example, one you started by
-  hand) take capacity too. tasuki counts them every 15 seconds.
+  hand) take capacity too. tasuki counts them every 15 seconds, but it can
+  only see the VMs of its own user (`tart list`).
 - Slot *n* always uses the same MAC address, so each slot keeps getting the
   same DHCP lease instead of using up the lease pool.
 
 With several pools, the pools' `min_idle` must add up to less than the number
 of slots, or standby VMs could hold every slot while another pool's jobs wait.
+
+### Holding a slot for another VM
+
+A macOS VM started by another user, such as an interactive VM for trying
+apps, is invisible to tasuki but still counts against the host's limit: if
+tasuki then boots a VM into what it thinks is a free slot, that VM fails to
+start. `tasuki hold` keeps a slot for such a VM:
+
+```
+sudo -u runner -H ~runner/.local/bin/tasuki hold -name lab -retry
+```
+
+- The request waits ahead of every waiting job, even ones that came earlier,
+  but behind earlier holds. It never takes a slot away from a running job: it gets the
+  next one that is freed.
+- `held slot N` on stdout says the slot is held; start the VM then. The hold
+  lasts as long as the command runs, and ends when its stdin reaches end of
+  file or it gets SIGINT, SIGTERM or SIGHUP. A script that runs the VM can
+  feed it a pipe, so the slot comes back even if the script is killed.
+- A hold is the connection to the control socket. If tasuki stops or
+  restarts, the hold ends (`lost`); with `-retry` the command asks again
+  until it gets a slot, and while tasuki is not running it prints
+  `not running` and keeps trying.
+- Holds are not affected by `drain`, and `tasuki status` lists them.
 
 ## Failure handling
 

@@ -96,3 +96,66 @@ func TestForeignVMsReduceCapacity(t *testing.T) {
 		t.Fatalf("expected a second slot once the foreign VM stopped, got %v", sl)
 	}
 }
+
+func acquireFirstAsync(s *Scheduler, ctx context.Context, owner string) <-chan *Slot {
+	ch := make(chan *Slot, 1)
+	go func() {
+		sl, err := s.AcquireFirst(ctx, owner)
+		if err != nil {
+			close(ch)
+			return
+		}
+		ch <- sl
+	}()
+	return ch
+}
+
+func TestAcquireFirstGoesAhead(t *testing.T) {
+	s := New(1, nil, nil)
+	ctx := context.Background()
+	held, _ := s.Acquire(ctx, "job")
+
+	job := acquireAsync(s, ctx, "job2")
+	waitQueued(t, s, 1)
+	hold := acquireFirstAsync(s, ctx, "hold:a")
+	waitQueued(t, s, 2)
+	hold2 := acquireFirstAsync(s, ctx, "hold:b")
+	waitQueued(t, s, 3)
+
+	want := []string{"hold:a", "hold:b", "job2"}
+	for i, w := range s.Snapshot().Waiting {
+		if w.Owner != want[i] {
+			t.Fatalf("queue = %+v, want order %v", s.Snapshot().Waiting, want)
+		}
+	}
+
+	// A held slot is not taken away: nothing is granted until it is freed.
+	select {
+	case <-hold:
+		t.Fatal("AcquireFirst must not preempt a held slot")
+	case <-time.After(20 * time.Millisecond):
+	}
+	held.Release()
+	a := <-hold
+	a.Release()
+	b := <-hold2
+	select {
+	case <-job:
+		t.Fatal("job2 must wait behind both holds")
+	case <-time.After(20 * time.Millisecond):
+	}
+	b.Release()
+	if sl := <-job; sl == nil {
+		t.Fatal("job2 got no slot")
+	}
+}
+
+func TestAcquireFirstFreeSlotAtOnce(t *testing.T) {
+	s := New(2, nil, nil)
+	ctx := context.Background()
+	_, _ = s.Acquire(ctx, "job")
+	sl, err := s.AcquireFirst(ctx, "hold:a")
+	if err != nil || sl == nil {
+		t.Fatalf("free slot not granted: %v", err)
+	}
+}

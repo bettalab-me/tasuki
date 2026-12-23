@@ -3,7 +3,8 @@
 // The host can run only a few macOS VMs at once. Every pool asks the
 // scheduler for a slot before it boots a VM and gives the slot back after the
 // VM is deleted. Requests are served first come, first served, so a busy pool
-// cannot starve another one.
+// cannot starve another one. A request made with AcquireFirst (a slot held
+// for someone else's VM, see `tasuki hold`) goes ahead of the others.
 package scheduler
 
 import (
@@ -32,6 +33,7 @@ type Scheduler struct {
 type waiter struct {
 	owner string
 	since time.Time
+	first bool     // queued with AcquireFirst
 	ch    chan int // receives the granted slot ID
 }
 
@@ -53,9 +55,29 @@ func New(max int, foreign ForeignCounter, log *slog.Logger) *Scheduler {
 // Acquire waits for a free slot, in arrival order. It returns ctx.Err() if
 // ctx ends first.
 func (s *Scheduler) Acquire(ctx context.Context, owner string) (*Slot, error) {
-	w := &waiter{owner: owner, since: time.Now(), ch: make(chan int, 1)}
+	return s.acquire(ctx, owner, false)
+}
+
+// AcquireFirst is Acquire, except that the request waits ahead of every
+// request made with Acquire (and behind earlier AcquireFirst requests). It
+// does not take a slot away from anyone: it gets the next one that is freed.
+func (s *Scheduler) AcquireFirst(ctx context.Context, owner string) (*Slot, error) {
+	return s.acquire(ctx, owner, true)
+}
+
+func (s *Scheduler) acquire(ctx context.Context, owner string, first bool) (*Slot, error) {
+	w := &waiter{owner: owner, since: time.Now(), first: first, ch: make(chan int, 1)}
 	s.mu.Lock()
-	s.queue = append(s.queue, w)
+	i := len(s.queue)
+	if first {
+		i = 0
+		for i < len(s.queue) && s.queue[i].first {
+			i++
+		}
+	}
+	s.queue = append(s.queue, nil)
+	copy(s.queue[i+1:], s.queue[i:])
+	s.queue[i] = w
 	s.grantLocked()
 	s.mu.Unlock()
 
