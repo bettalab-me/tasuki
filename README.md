@@ -3,6 +3,13 @@
 [![ci](https://github.com/bettalab-me/tasuki/actions/workflows/ci.yml/badge.svg)](https://github.com/bettalab-me/tasuki/actions/workflows/ci.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/how-a-job-runs-dark.svg">
+    <img src="docs/assets/how-a-job-runs-light.svg" width="600" alt="How tasuki runs a job. Jobs wait on GitHub. tasuki, on one Mac, takes them and lines them up, first come, first served. For each job it clones an image into a new VM, runs that one job in it, and deletes the VM, which makes room for the next job. Up to 2 VMs run at once.">
+  </picture>
+</p>
+
 tasuki turns one Apple Silicon Mac into a GitHub Actions runner host for macOS
 and iOS builds. Every job runs in a fresh [Tart](https://tart.run/) macOS VM
 that is deleted afterwards.

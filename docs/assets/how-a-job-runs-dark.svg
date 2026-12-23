@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 572" width="720" height="572" role="img" aria-labelledby="t">
+<!-- how-a-job-runs-light.svg and how-a-job-runs-dark.svg differ only in the colours in <style>. Change both. -->
+<title id="t">How tasuki runs a job</title>
+<style>
+  text { font: 28px -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: #f0f6fc }
+  .h { font-size: 32px; font-weight: 700 }
+  .s { font-weight: 600; text-anchor: middle }
+  .m { fill: #9198a1 }
+  .n { font-weight: 700; fill: #ffffff; text-anchor: middle }
+  .bg { fill: #0d1117 }
+  .card { fill: #151b23; stroke: #3d444d; stroke-width: 2 }
+  .lane { fill: #0d1117; stroke: #3d444d; stroke-width: 2 }
+  .job { fill: #1f6feb }
+  .img path, .vm, .gone, .a, .x { fill: none; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round }
+  .img path { stroke: #9198a1 }
+  .vm { stroke: #3fb950 }
+  .gone { stroke: #f85149; stroke-dasharray: 7 9 }
+  .x { stroke: #f85149 }
+  .a { stroke: #9198a1; stroke-width: 3.5 }
+</style>
+<rect class="bg" width="720" height="572" rx="14"/>
+<g>
+  <rect class="card" x="8" y="8" width="704" height="76" rx="14"/>
+  <text class="h" x="32" y="57">GitHub</text>
+  <g><rect class="job" x="226" y="22" width="48" height="48" rx="10"/><text class="n" x="250" y="56">5</text></g><g><rect class="job" x="284" y="22" width="48" height="48" rx="10"/><text class="n" x="308" y="56">6</text></g><g><rect class="job" x="342" y="22" width="48" height="48" rx="10"/><text class="n" x="366" y="56">7</text></g>
+  <text class="m" x="408" y="56">jobs waiting</text>
+</g>
+<path class="a" d="M360 90v32m-9-9 9 9 9-9"/>
+<g>
+  <rect class="card" x="8" y="130" width="704" height="434" rx="14"/>
+  <text class="h" x="32" y="177">One Mac with tasuki</text>
+  <text class="m" x="688" y="176" text-anchor="end">up to 2 VMs at once</text>
+  <g><rect class="job" x="118" y="200" width="48" height="48" rx="10"/><text class="n" x="142" y="234">3</text></g><g><rect class="job" x="176" y="200" width="48" height="48" rx="10"/><text class="n" x="200" y="234">4</text></g>
+  <text class="m" x="242" y="234">first come, first served</text>
+  <path class="a" d="M142 254v26m-9-9 9 9 9-9"/>
+  <text class="s" x="142" y="314">Clone image</text>
+  <text class="s" x="390" y="314">Run one job</text>
+  <text class="s" x="616" y="314">Delete VM</text>
+  <rect class="lane" x="56" y="330" width="636" height="84" rx="12"/>
+  <g class="img"><path d="M74 362l26-13 26 13-26 13z"/><path d="M74 373l26 13 26-13M74 384l26 13 26-13"/></g>
+  <path class="a" d="M132 372H154m-9-9 9 9-9 9"/>
+  <rect class="vm" x="162" y="347" width="68" height="50" rx="8"/>
+  <text class="s" x="196" y="382">VM</text>
+  <path class="a" d="M242 372H336m-9-9 9 9-9 9"/>
+  <rect class="vm" x="348" y="340" width="84" height="64" rx="8"/>
+  <g><rect class="job" x="368" y="350" width="44" height="44" rx="10"/><text class="n" x="390" y="382">1</text></g>
+  <path class="a" d="M444 372H562m-9-9 9 9-9 9"/>
+  <rect class="gone" x="574" y="340" width="84" height="64" rx="8"/>
+  <path class="x" d="M603 359l26 26m0-26-26 26"/>
+  <rect class="lane" x="56" y="424" width="636" height="84" rx="12"/>
+  <g class="img"><path d="M74 456l26-13 26 13-26 13z"/><path d="M74 467l26 13 26-13M74 478l26 13 26-13"/></g>
+  <path class="a" d="M132 466H154m-9-9 9 9-9 9"/>
+  <rect class="vm" x="162" y="441" width="68" height="50" rx="8"/>
+  <text class="s" x="196" y="476">VM</text>
+  <path class="a" d="M242 466H336m-9-9 9 9-9 9"/>
+  <rect class="vm" x="348" y="434" width="84" height="64" rx="8"/>
+  <g><rect class="job" x="368" y="444" width="44" height="44" rx="10"/><text class="n" x="390" y="476">2</text></g>
+  <path class="a" d="M444 466H562m-9-9 9 9-9 9"/>
+  <rect class="gone" x="574" y="434" width="84" height="64" rx="8"/>
+  <path class="x" d="M603 453l26 26m0-26-26 26"/>
+  <path class="a" d="M616 514v14q0 12-12 12H538M242 540H44q-12 0-12-12V236q0-12 12-12H106m-9-9 9 9-9 9"/>
+  <text class="m" x="390" y="549" text-anchor="middle">free for the next job</text>
+</g>
+</svg>
