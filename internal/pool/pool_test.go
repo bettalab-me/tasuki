@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/actions/scaleset"
@@ -71,7 +73,8 @@ func (a *fakeAPI) removedCount() int {
 
 type fakeLauncher struct {
 	mu       sync.Mutex
-	failNext int // fail this many boots
+	failNext int           // fail this many boots
+	hold     chan struct{} // if set, Boot waits until it is closed
 	booted   chan *fakeMachine
 	live     atomic.Int32 // machines booted and not destroyed
 	maxLive  atomic.Int32
@@ -90,6 +93,13 @@ func (l *fakeLauncher) Boot(ctx context.Context, spec machine.Spec) (machine.Mac
 	l.mu.Unlock()
 	if fail {
 		return nil, errors.New("boot failed (test)")
+	}
+	if l.hold != nil {
+		select {
+		case <-l.hold:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 	n := l.live.Add(1)
 	for {
@@ -164,6 +174,8 @@ func newTestPool(t *testing.T, name string, sched *scheduler.Scheduler, l *fakeL
 		BackoffBase: 50 * time.Millisecond,
 		ExitTimeout: time.Second,
 		IdleGrace:   30 * time.Millisecond,
+
+		SurplusGrace: 10 * time.Millisecond,
 	}
 	if mod != nil {
 		mod(&o)
@@ -291,6 +303,135 @@ func TestCancelWaitingWhenJobGoesAway(t *testing.T) {
 		t.Fatalf("VM %s booted for a cancelled job", m.Name())
 	case <-time.After(50 * time.Millisecond):
 	}
+}
+
+// GitHub takes back a job that no runner picked up within 5 minutes and
+// assigns it again a moment later. takeBack is that, for one of n jobs.
+func takeBack(t *testing.T, p *Pool, n int) {
+	t.Helper()
+	scale(t, p, stats(n-1))
+	synctest.Wait()
+	time.Sleep(700 * time.Millisecond)
+	scale(t, p, stats(n))
+	synctest.Wait()
+}
+
+func withSurplusGrace(o *Options) { o.SurplusGrace = 5 * time.Second }
+
+func TestJobTakenBackKeepsItsPlaceInTheQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sched := scheduler.New(1, nil, nil)
+		busy, _ := sched.Acquire(context.Background(), "someone else")
+		l := newLauncher()
+		first := newTestPool(t, "first", sched, l, &fakeAPI{}, withSurplusGrace)
+		second := newTestPool(t, "second", sched, l, &fakeAPI{}, withSurplusGrace)
+		scale(t, first, stats(1))
+		synctest.Wait()
+		asked := time.Now()
+		time.Sleep(time.Minute)
+		scale(t, second, stats(1))
+		synctest.Wait()
+
+		for range 3 {
+			time.Sleep(4 * time.Minute)
+			takeBack(t, first, 1)
+			takeBack(t, second, 1)
+		}
+		time.Sleep(time.Minute) // nothing is stopped later, either
+
+		w := sched.Snapshot().Waiting
+		if len(w) != 2 || w[0].Owner != "first" || w[1].Owner != "second" {
+			t.Fatalf("queue %+v, want first, second", w)
+		}
+		if !w[0].Since.Equal(asked) {
+			t.Errorf("the first job waits since %s, want %s", w[0].Since, asked)
+		}
+		busy.Release()
+		if m := waitBoot(t, l); !strings.HasPrefix(m.Name(), "tasuki-first-") {
+			t.Errorf("%s was booted, want the first pool's VM", m.Name())
+		}
+	})
+}
+
+func TestJobTakenBackWhileItsVMBoots(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := newLauncher()
+		l.hold = make(chan struct{})
+		p := newTestPool(t, "macos", scheduler.New(1, nil, nil), l, &fakeAPI{}, withSurplusGrace)
+		scale(t, p, stats(1))
+		synctest.Wait()
+		name := p.Snapshot().Runners[0].Name
+		if s := runnerState(p, name); s != StateBooting {
+			t.Fatalf("state %q, want booting", s)
+		}
+		takeBack(t, p, 1)
+		time.Sleep(time.Minute)
+		close(l.hold)
+		if m := waitBoot(t, l); m.Name() != name {
+			t.Errorf("%s was booted, want %s", m.Name(), name)
+		}
+	})
+}
+
+// Of two waiting jobs, one is cancelled for good and one comes back: one
+// runner goes, after the grace, and the longest-waiting one stays.
+func TestCancelledAndTakenBackAtOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sched := scheduler.New(1, nil, nil)
+		busy, _ := sched.Acquire(context.Background(), "someone else")
+		defer busy.Release()
+		p := newTestPool(t, "macos", sched, newLauncher(), &fakeAPI{}, withSurplusGrace)
+		scale(t, p, stats(1))
+		synctest.Wait()
+		asked := time.Now()
+		time.Sleep(time.Minute)
+		scale(t, p, stats(2))
+		synctest.Wait()
+
+		scale(t, p, stats(1)) // cancelled
+		time.Sleep(3 * time.Second)
+		takeBack(t, p, 1) // the other one, while the first is not due yet
+		if n := len(sched.Snapshot().Waiting); n != 2 {
+			t.Fatalf("%d waiting before the grace is over, want 2", n)
+		}
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		w := sched.Snapshot().Waiting
+		if len(w) != 1 || !w[0].Since.Equal(asked) {
+			t.Fatalf("queue %+v, want only the one waiting since %s", w, asked)
+		}
+	})
+}
+
+func TestSurplusIsStoppedAfterTheGrace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sched := scheduler.New(1, nil, nil)
+		busy, _ := sched.Acquire(context.Background(), "someone else")
+		defer busy.Release()
+		p := newTestPool(t, "macos", sched, newLauncher(), &fakeAPI{}, withSurplusGrace)
+		waiting := func() int { synctest.Wait(); return len(sched.Snapshot().Waiting) }
+
+		scale(t, p, stats(1))
+		scale(t, p, stats(0)) // no further message comes
+		time.Sleep(5*time.Second - time.Millisecond)
+		if n := waiting(); n != 1 {
+			t.Fatalf("%d waiting before the grace is over, want 1", n)
+		}
+		time.Sleep(time.Millisecond)
+		if n := waiting(); n != 0 {
+			t.Fatalf("%d waiting after the grace, want 0", n)
+		}
+
+		// Draining does not wait for it.
+		scale(t, p, stats(1))
+		if n := waiting(); n != 1 {
+			t.Fatalf("%d waiting, want 1", n)
+		}
+		p.SetDraining(true)
+		if n := waiting(); n != 0 {
+			t.Fatalf("%d waiting while draining, want 0", n)
+		}
+	})
 }
 
 func TestBootFailureBacksOffAndRetries(t *testing.T) {

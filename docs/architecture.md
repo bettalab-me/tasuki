@@ -116,8 +116,15 @@ A pool wants `min(max_runners, min_idle + jobs assigned to its scale set)`
 runners, or none while draining. This is the rule of GitHub's reference
 scaler. When it wants more, it starts more (subject to backoff, below).
 
-Stopping runners is the delicate part. tasuki stops a surplus runner only if
-it cannot have a job:
+Stopping runners is the delicate part. When there are more runners than jobs,
+tasuki first waits 5 seconds, because the job may come back: GitHub takes back
+a job that no runner picked up within 5 minutes (it reports it as completed,
+`canceled`, with no runner) and assigns it again, under a new ID, about a
+second later. Stopping its runner at once would send a job that waits for a
+slot to the end of the scheduler's queue every 5 minutes. Draining does not
+wait.
+
+Then tasuki stops a surplus runner only if it cannot have a job:
 
 - **waiting** and **booting** runners are stopped first (newest first);
 - **idle** runners only after they have been idle for a minute.
