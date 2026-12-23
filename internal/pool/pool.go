@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -92,6 +93,12 @@ type Options struct {
 	// second of getting one, while GitHub's JobStarted message can lag by
 	// half a minute; the grace keeps a runner that just got a job safe.
 	IdleGrace time.Duration
+	// SurplusGrace is how long there must have been more runners than jobs
+	// before a runner is stopped for it. GitHub takes back a job that no
+	// runner picked up within 5 minutes and assigns it again, as a new job,
+	// about a second later. Without the grace, a job that waits for a slot
+	// would lose its place in the scheduler's queue every 5 minutes.
+	SurplusGrace time.Duration
 }
 
 // Pool is safe for concurrent use.
@@ -108,6 +115,8 @@ type Pool struct {
 	failures     int
 	backoffUntil time.Time
 	retry        *time.Timer
+	surplus      []time.Time // since when there is a 1st, 2nd, ... surplus runner
+	recheck      *time.Timer // evaluates again when the next one is due
 	draining     bool
 	stopped      bool
 	lastErr      string
@@ -152,6 +161,9 @@ func New(o Options) *Pool {
 	}
 	if o.IdleGrace == 0 {
 		o.IdleGrace = time.Minute
+	}
+	if o.SurplusGrace == 0 {
+		o.SurplusGrace = 5 * time.Second
 	}
 	return &Pool{
 		name:    o.Pool.Name,
@@ -295,7 +307,8 @@ func repoName(j scaleset.JobMessageBase) string {
 
 // evaluateLocked starts or cancels runners so that the number of runners
 // matches min(max_runners, min_idle + jobs assigned to this scale set), or
-// zero while draining or while the pool has no image yet.
+// zero while draining or while the pool has no image yet. It starts them at
+// once, but stops them only after SurplusGrace, unless the pool is to have none.
 func (p *Pool) evaluateLocked() {
 	if p.stopped {
 		return
@@ -317,6 +330,12 @@ func (p *Pool) evaluateLocked() {
 		}
 	}
 
+	grace := p.o.SurplusGrace
+	if p.draining || p.o.Pool.Image == "" {
+		grace = 0
+	}
+	due := p.surplusDueLocked(max(0, len(active)-desired), grace)
+
 	switch {
 	case desired > len(active):
 		if wait := time.Until(p.backoffUntil); wait > 0 {
@@ -333,12 +352,11 @@ func (p *Pool) evaluateLocked() {
 		for range desired - len(active) {
 			p.spawnLocked()
 		}
-	case desired < len(active):
+	case due > 0:
 		// Stop surplus runners that cannot have a job: waiting and booting
 		// ones, then connected ones that have been idle for IdleGrace.
 		// Runners that are starting, busy or just became idle are left
 		// alone; the next evaluation looks at them again.
-		surplus := len(active) - desired
 		sort.Slice(active, func(i, j int) bool { return active[i].created.After(active[j].created) })
 		idleFor := func(r *runner) bool { return time.Since(r.since) >= p.o.IdleGrace }
 		for _, pick := range []func(*runner) bool{
@@ -347,7 +365,7 @@ func (p *Pool) evaluateLocked() {
 			func(r *runner) bool { return r.state == StateIdle && idleFor(r) },
 		} {
 			for _, r := range active {
-				if surplus > 0 && r.state != StateStopping && pick(r) {
+				if due > 0 && r.state != StateStopping && pick(r) {
 					p.log.Info("stopping surplus runner VM", "vm", r.name, "state", r.state,
 						"assigned_jobs", assigned, "draining", p.draining)
 					if r.state == StateIdle {
@@ -356,11 +374,41 @@ func (p *Pool) evaluateLocked() {
 						r.cancel(errScaleDown)
 						p.setStateLocked(r, StateStopping)
 					}
-					surplus--
+					due--
 				}
 			}
 		}
 	}
+}
+
+// surplusDueLocked notes that there are n surplus runners now, and returns how
+// many have been there for the grace. If there are others, it has the pool
+// evaluated again when the next one is due.
+func (p *Pool) surplusDueLocked(n int, grace time.Duration) int {
+	now := time.Now()
+	if gone := len(p.surplus) - n; gone > 0 {
+		// Either the oldest were stopped, or jobs came back. Which ones is
+		// not known, so assume the oldest: that stops none too early.
+		p.surplus = slices.Delete(p.surplus, 0, gone)
+	}
+	for len(p.surplus) < n {
+		p.surplus = append(p.surplus, now)
+	}
+	if p.recheck != nil {
+		p.recheck.Stop()
+		p.recheck = nil
+	}
+	for i, since := range p.surplus {
+		if wait := grace - now.Sub(since); wait > 0 {
+			p.recheck = time.AfterFunc(wait, func() {
+				p.mu.Lock()
+				defer p.mu.Unlock()
+				p.evaluateLocked()
+			})
+			return i
+		}
+	}
+	return n
 }
 
 func (p *Pool) spawnLocked() {
@@ -696,6 +744,9 @@ func (p *Pool) Shutdown(ctx context.Context) error {
 	p.stopped = true
 	if p.retry != nil {
 		p.retry.Stop()
+	}
+	if p.recheck != nil {
+		p.recheck.Stop()
 	}
 	for _, r := range p.runners {
 		r.cancel(errShutdown)
