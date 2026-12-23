@@ -1,6 +1,7 @@
-# tasuki configuration example. Copy to ~/.config/tasuki/config.toml of the
-# user that runs tasuki. Paths may start with "~/". Secrets never go in this
-# file, only where they are; each secret file must be chmod 600.
+# tasuki configuration example; docs/configuration.md describes every key.
+# Copy it to ~/.config/tasuki/config.toml of the user that runs tasuki. Paths
+# may start with "~/". Secrets never go in this file, only where they are; each
+# secret file must be chmod 600.
 
 [github]
 # Organization the scale sets are registered with.
@@ -21,9 +22,9 @@ max_macos_vms = 2
 vm_name_prefix = "tasuki"
 # No new VM starts while the Tart volume has less free space than this.
 min_free_disk_gb = 60
-# tart_path = "/path/to/tart"      # default: $PATH, then `mise which tart`
+# tart_path = "/path/to/tart"      # default: $PATH, `mise which tart`, Homebrew
 
-# How tasuki logs in to VMs (see "Image contract" in the README).
+# How tasuki logs in to VMs (see docs/images.md).
 ssh_private_key_path = "~/.config/tasuki/vm_ed25519"
 ssh_user = "admin"
 runner_dir = "~/actions-runner"    # in the VM
@@ -36,7 +37,7 @@ keychain_password_path = "~/.config/tasuki/keychain-password"
 # keychain_path = "~/Library/Keychains/login.keychain-db"
 
 state_dir = "~/.local/state/tasuki"   # control socket and instance lock
-log_format = "text"                   # or "json"
+log_format = "text"                   # default: "json"
 log_level = "info"
 log_file = "~/Library/Logs/tasuki/tasuki.log"   # default: stderr
 log_max_size_mb = 10
@@ -62,7 +63,7 @@ min_idle = 0                # VMs kept booted and waiting for jobs; with several
 max_job_duration = "6h"     # the VM is stopped 15 minutes after this
 # head_start = "15m"        # queue for a VM as if having asked 15 minutes
                             # earlier than it did (default 0, at most 2h; see
-                            # "Head start" in the README)
+                            # "Head start" in docs/configuration.md)
 # labels = ["xcode-26"]     # extra runs-on labels
 
   # Optional: share a host directory into the VM. macOS guests see it at
@@ -77,9 +78,9 @@ image = "xcode-16.4"
 cpu = 4
 memory_gb = 8
 
-# Optional: pools made from image recipes (see "Image recipes" in the
-# README). Each <subdir>/<name>/ with a recipe.toml and a setup.sh in the
-# repository becomes the pool <name>, with an image tasuki builds.
+# Optional: pools made from image recipes (see docs/recipes.md). Each
+# <subdir>/<name>/ with a recipe.toml and a setup.sh in the repository becomes
+# the pool <name>, with an image tasuki builds.
 # [recipes]
 # git_url = "git@github.com:your-org/ci-images.git"
 # git_branch = "main"

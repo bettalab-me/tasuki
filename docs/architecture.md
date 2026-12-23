@@ -1,7 +1,9 @@
 # Architecture
 
-This document explains how tasuki works and why. For setup and day-to-day
-use, see the [README](../README.md).
+This document explains how tasuki works and why, for contributors and for those
+who want to know what they run. To set it up, see
+[Getting started](getting-started.md); for day-to-day use, see
+[Operations](operations.md).
 
 ## Goals and non-goals
 
@@ -19,9 +21,9 @@ Non-goals:
 - Several hosts. [Orchard](https://github.com/openai/orchard) orchestrates
   Tart across a cluster.
 - Building images from scratch. tasuki uses local Tart VMs that you build
-  with any tool (see "Image contract" in the README). It only builds images
-  *on top of* such a base, from recipes (see "Image recipes" below).
-- Isolating jobs from your network. See "Security model".
+  with any tool (see the [image contract](images.md#image-contract)). It only
+  builds images *on top of* such a base, from [recipes](#image-recipes).
+- Isolating jobs from your network. See [Security model](#security-model).
 
 ## Overview
 
@@ -179,24 +181,16 @@ of slots, or standby VMs could hold every slot while another pool's jobs wait.
 A macOS VM started by another user, such as an interactive VM for trying
 apps, is invisible to tasuki but still counts against the host's limit: if
 tasuki then boots a VM into what it thinks is a free slot, that VM fails to
-start. `tasuki hold` keeps a slot for such a VM:
+start. [`tasuki hold`](operations.md#keep-a-slot-for-a-vm-of-your-own) keeps a
+slot for such a VM.
 
-```
-sudo -u runner -H ~runner/.local/bin/tasuki hold -name lab -retry
-```
-
-- The request waits ahead of every waiting job, even ones that came earlier
-  or have a `head_start`, but behind earlier holds. It never takes a slot away from a running job: it gets the
-  next one that is freed.
-- `held slot N` on stdout says the slot is held; start the VM then. The hold
-  lasts as long as the command runs, and ends when its stdin reaches end of
-  file or it gets SIGINT, SIGTERM or SIGHUP. A script that runs the VM can
-  feed it a pipe, so the slot comes back even if the script is killed.
-- A hold is the connection to the control socket. If tasuki stops or
-  restarts, the hold ends (`lost`); with `-retry` the command asks again
-  until it gets a slot, and while tasuki is not running it prints
-  `not running` and keeps trying.
-- Holds are not affected by `drain`, and `tasuki status` lists them.
+- The request waits ahead of every waiting job, even ones that came earlier or
+  have a `head_start`, but behind earlier holds. It never takes a slot away from
+  a running job: it gets the next one that is freed.
+- A hold is the connection to the control socket, so it cannot outlive the
+  command that asked for it, however that ends. If tasuki stops or restarts, the
+  hold is lost.
+- `drain` does not affect holds: they start no VM of tasuki's.
 
 ## Failure handling
 
@@ -249,9 +243,10 @@ recipes, compare them with what it has, then start at most one build.
   once it has one, that tasuki is not draining and that the base has not
   changed; otherwise it is postponed, not failed. `drain` also cancels a
   build that is still waiting; a build that has started runs to its end, as
-  a job would. The build VM keeps the base's hostname. The build VM is `<image>.build`, the check VM
-  `<image>.verify`. Only after the check succeeds is the build VM renamed to
-  the image name, so an image under its final name is always complete.
+  a job would. The build VM is `<image>.build` and keeps the base's hostname;
+  the check VM is `<image>.verify`. Only after the check succeeds is the build
+  VM renamed to the image name, so an image under its final name is always
+  complete.
 - **Sealing** happens after `setup.sh`, over SSH: tasuki rewrites
   `ssh_user`'s `authorized_keys` with its own key only and writes
   `/etc/ssh/sshd_config.d/000-tasuki.conf` (no password or
@@ -273,10 +268,10 @@ recipes, compare them with what it has, then start at most one build.
   directory is kept even when the recipe has no pool right now (it is
   broken, or its scale set cannot be created). Images that are running are
   left alone. `.build` and `.verify` VMs that no build uses are stopped and
-  deleted at once. If the image a pool serves disappears, it is built again. Only names starting with
-  `<vm_name_prefix>-recipe.` are ever touched; they contain dots, which
-  runner VM names never do. Cleanup only runs after recipes were read
-  successfully, so a fetch error never deletes images.
+  deleted at once. If the image a pool serves disappears, it is built again.
+  Only names starting with `<vm_name_prefix>-recipe.` are ever touched; they
+  contain dots, which runner VM names never do. Cleanup only runs after recipes
+  were read successfully, so a fetch error never deletes images.
 - **Removal.** A removed recipe's pool is drained; when its last VM is gone,
   the pool stops and its scale set is deleted. (Scale sets of pools from the
   config file are never deleted.) A recipe that is broken now keeps its pool
@@ -339,12 +334,15 @@ These shaped the design; they were measured, not documented:
   then.
 - After an unclean stop, creating a message session fails with a conflict
   for up to a minute.
-- GitHub stops assigning jobs to runners more than 30 days behind the latest
-  runner release. tasuki disables runner self-updates (a VM lives for one job
-  anyway), so images must be rebuilt at least monthly.
 
 ## Limitations and ideas
 
+- tasuki disables the runner's self-updates (a VM lives for one job anyway), and
+  GitHub stops sending jobs to outdated runners. So somebody has to
+  [update the images](images.md#keep-the-runner-current); tasuki does not warn
+  about old ones.
+- Only organizations are supported. A repository's URL in `github.url` passes
+  validation but is untested, and needs other App permissions.
 - No network isolation between VMs. Tart's Softnet could restrict VM traffic
   but is not used yet.
 - Images must exist locally; tasuki does not pull them.
@@ -361,4 +359,4 @@ These shaped the design; they were measured, not documented:
   (its image is kept). A recipe that breaks while tasuki runs keeps its
   pool.
 - Persistent caches across jobs are possible only through shared directories
-  (`[[pool.dirs]]`), which jobs can also write to unless they are read-only.
+  (`[[pool.dir]]`), which jobs can also write to unless they are read-only.

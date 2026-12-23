@@ -1,7 +1,8 @@
 #!/bin/bash
 # Build tasuki and install it for the user that runs it (default: runner,
 # override with TASUKI_USER), at ~runner/.local/bin/tasuki. Needs Go (mise
-# is used if it is installed) and passwordless `sudo -u runner`.
+# is used if it is installed) and a `sudo -u runner` that does not ask for a
+# password: run `sudo -v` first if yours does.
 #
 #   scripts/install-binary.sh            # build and install
 #   scripts/install-binary.sh --restart  # ... then ask the running tasuki to
@@ -24,6 +25,7 @@ cd /  # the runner user cannot enter the repository's directory
 
 # Write to a temporary name next to the target, then rename: a running
 # tasuki keeps its old binary until it restarts.
+# shellcheck disable=SC2024 # this user reads the new binary, on purpose
 sudo -n -u "$user" -H /bin/sh -c '
   set -e
   mkdir -p "$1"
@@ -39,6 +41,7 @@ if [[ ${1:-} == --restart ]]; then
   # the new binary. Use `tasuki drain -wait` first to let jobs finish.
   # Only the daemon: a `tasuki hold` of the same user must keep running.
   if pid=$(sudo -n -u "$user" -H pgrep -u "$user" -f "^$dest_dir/tasuki run( |\$)"); then
+    # shellcheck disable=SC2086 # one word per process
     sudo -n -u "$user" -H kill -TERM $pid
     echo "sent SIGTERM to tasuki (pid $pid); waiting for launchd to start the new binary"
     # Right after an update, macOS may refuse the first start (the launch
@@ -53,7 +56,7 @@ if [[ ${1:-} == --restart ]]; then
         exit 0
       fi
     done
-    echo "the new tasuki did not answer within 4 minutes; see its logs and \`launchctl print system/<label>\`" >&2
+    echo "the new tasuki did not answer within 4 minutes; see its logs and \`launchctl print system/me.bettalab.tasuki\`" >&2
     exit 1
   else
     echo "tasuki is not running"

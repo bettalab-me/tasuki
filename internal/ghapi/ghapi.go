@@ -69,8 +69,9 @@ func Labels(p config.Pool) []scaleset.Label {
 }
 
 // EnsureScaleSet gets the pool's scale set, creating it or updating its
-// labels and settings when they differ. Scale sets are never deleted by
-// tasuki: jobs queued for them would have nowhere to go.
+// labels and settings when they differ. The scale sets of pools from the
+// config file are never deleted by tasuki: jobs queued for them would have
+// nowhere to go. (The recipe manager deletes those of removed recipes.)
 func EnsureScaleSet(ctx context.Context, c *scaleset.Client, groupID int, p config.Pool, log *slog.Logger) (*scaleset.RunnerScaleSet, error) {
 	want := Labels(p)
 	set, err := c.GetRunnerScaleSet(ctx, groupID, p.Name)
