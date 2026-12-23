@@ -78,6 +78,8 @@ func TestParseErrors(t *testing.T) {
 		{"bad runner dir", `runner_dir = "~/a b"`, "runner_dir"},
 		{"bad duration", `idle_timeout = "soon"`, "idle_timeout"},
 		{"max runners above host", `max_runners = 3`, "max_runners must be between"},
+		{"negative head start", `head_start = "-1m"`, "head_start must be between 0 and 2h"},
+		{"head start too long", `head_start = "2h1m"`, "head_start must be between 0 and 2h"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -91,7 +93,7 @@ func TestParseErrors(t *testing.T) {
 				src = strings.Replace(sample, `image = "xcode-26.6"`, tc.edit, 1)
 			case "bad pool name":
 				src = strings.Replace(sample, `name = "macos-26-xcode-26.6"`, tc.edit, 1)
-			case "max runners above host":
+			case "max runners above host", "negative head start", "head start too long":
 				src = strings.Replace(sample, "max_runners = 1", tc.edit, 1)
 			}
 			_, err := Parse([]byte(src))
@@ -190,6 +192,48 @@ func TestRecipes(t *testing.T) {
 	noPools := recipesOnly[:strings.Index(recipesOnly, "[recipes]")]
 	if _, err := Parse([]byte(noPools)); err == nil || !strings.Contains(err.Error(), "at least one [[pool]]") {
 		t.Errorf("a config without pools and recipes: got %v", err)
+	}
+}
+
+func TestHeadStart(t *testing.T) {
+	c, err := Parse([]byte(sample))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range c.Pools {
+		if p.HeadStart.Duration != 0 {
+			t.Errorf("pool %s has a head start of %s without asking for one", p.Name, p.HeadStart)
+		}
+	}
+	c, err = Parse([]byte(strings.Replace(sample, "max_runners = 1", `head_start = "15m"`, 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a, b := c.Pools[0].HeadStart.Duration, c.Pools[1].HeadStart.Duration; a != 0 || b != 15*time.Minute {
+		t.Errorf("head starts %s and %s, want 0 and 15m", a, b)
+	}
+
+	if c, err = Parse([]byte(recipesOnly)); err != nil || len(c.Recipes.HeadStart) != 0 {
+		t.Fatalf("recipes without head starts: %v, %v", c.Recipes.HeadStart, err)
+	}
+	c, err = Parse([]byte(recipesOnly + "\n[recipes.head_start]\n\"app-foo\" = \"15m\"\n\"app-bar\" = \"0s\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h := c.Recipes.HeadStart; len(h) != 2 || h["app-foo"].Duration != 15*time.Minute || h["app-bar"].Duration != 0 {
+		t.Errorf("recipes' head starts: %v", h)
+	}
+	pool := "\n[[pool]]\nname = \"p\"\nimage = \"xcode-26.6\"\n"
+	for _, tc := range []struct{ add, want string }{
+		{"\"app-foo\" = \"-1s\"", "recipes.head_start.app-foo must be between 0 and 2h"},
+		{"\"app-foo\" = \"3h\"", "recipes.head_start.app-foo must be between 0 and 2h"},
+		{"\"app-foo\" = \"soon\"", "soon"},
+		{"\"app foo\" = \"15m\"", "is not valid"},
+		{"\"p\" = \"15m\"" + pool, "is a [[pool]]"},
+	} {
+		if _, err := Parse([]byte(recipesOnly + "\n[recipes.head_start]\n" + tc.add + "\n")); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%q: got %v, want %q", tc.add, err, tc.want)
+		}
 	}
 }
 

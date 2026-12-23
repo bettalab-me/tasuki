@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"text/tabwriter"
@@ -89,6 +90,9 @@ func printStatus(st *control.Status) {
 		}
 		if p.Draining {
 			state += ", draining"
+		}
+		if p.HeadStart != "" {
+			state += ", head start " + p.HeadStart
 		}
 		jobs := ""
 		if s := p.Statistics; s != nil {
@@ -463,5 +467,17 @@ func checkRecipes(ctx context.Context, cfg *config.Config, ok, warn, fail func(s
 	sort.Strings(badNames)
 	for _, n := range badNames {
 		warn("recipe %s is not valid: %v", n, bad[n])
+	}
+	ahead := make([]string, 0, len(r.HeadStart))
+	for n := range r.HeadStart {
+		ahead = append(ahead, n)
+	}
+	sort.Strings(ahead)
+	for _, n := range ahead {
+		if _, broken := bad[n]; broken || slices.Contains(names, n) {
+			ok("recipe %s: head start %s", n, r.HeadStart[n].Duration)
+		} else {
+			warn("recipes.head_start.%s: there is no such recipe (yet)", n)
+		}
 	}
 }

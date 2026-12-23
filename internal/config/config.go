@@ -18,6 +18,10 @@ import (
 // on one host (Apple's license allows two additional macOS instances).
 const MaxMacOSVMs = 2
 
+// MaxHeadStart is the longest head_start. It is also how long a pool's
+// requests can make another pool's request wait behind them, so it is short.
+const MaxHeadStart = 2 * time.Hour
+
 // Config is the whole configuration file.
 type Config struct {
 	GitHub  GitHub   `toml:"github"`
@@ -74,6 +78,7 @@ type Pool struct {
 	MaxRunners     int      `toml:"max_runners"`
 	MinIdle        int      `toml:"min_idle"`
 	MaxJobDuration Duration `toml:"max_job_duration"`
+	HeadStart      Duration `toml:"head_start"` // queue for a slot as if having asked this much earlier
 	Dirs           []Dir    `toml:"dir"`
 }
 
@@ -92,6 +97,11 @@ type Recipes struct {
 	MaxBuildTime  Duration          `toml:"max_build_time"`
 	LogDir        string            `toml:"log_dir"`
 	Bases         map[string]string `toml:"bases"` // name recipes use -> local Tart VM
+
+	// HeadStart is the head_start of recipes' pools, by recipe name. It is
+	// here and not in recipe.toml, so that who may write recipes cannot put
+	// their own jobs first.
+	HeadStart map[string]Duration `toml:"head_start"`
 }
 
 // Dir is a host directory shared into the VM (mounted by macOS guests under
@@ -421,6 +431,9 @@ func (c *Config) Validate() error {
 		if p.MaxJobDuration.Duration < time.Minute {
 			bad("%s: max_job_duration must be at least 1m", where)
 		}
+		if d := p.HeadStart.Duration; d < 0 || d > MaxHeadStart {
+			bad("%s: head_start must be between 0 and %s", where, MaxHeadStart)
+		}
 		dirs := map[string]bool{}
 		for _, d := range p.Dirs {
 			if !dirNameRe.MatchString(d.Name) {
@@ -483,6 +496,20 @@ func (c *Config) validateRecipes(bad func(string, ...any)) {
 			bad("recipes.bases.%s: image is required", name)
 		} else if strings.HasPrefix(img, h.VMNamePrefix+"-") {
 			bad("recipes.bases.%s: image %q must not start with %q", name, img, h.VMNamePrefix+"-")
+		}
+	}
+	static := map[string]bool{}
+	for _, p := range c.Pools {
+		static[p.Name] = true
+	}
+	for name, d := range r.HeadStart {
+		if !poolNameRe.MatchString(name) {
+			bad("recipes.head_start: name %q is not valid", name)
+		} else if static[name] {
+			bad("recipes.head_start: %q is a [[pool]]: set its own head_start", name)
+		}
+		if d.Duration < 0 || d.Duration > MaxHeadStart {
+			bad("recipes.head_start.%s must be between 0 and %s", name, MaxHeadStart)
 		}
 	}
 }

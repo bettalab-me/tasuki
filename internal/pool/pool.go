@@ -433,7 +433,10 @@ func (p *Pool) lifecycle(ctx context.Context, r *runner) {
 	defer p.wg.Done()
 	log := p.log.With("vm", r.name)
 
-	slot, err := p.o.Scheduler.Acquire(ctx, p.name)
+	p.mu.Lock()
+	headStart := p.o.Pool.HeadStart.Duration
+	p.mu.Unlock()
+	slot, err := p.o.Scheduler.AcquireAhead(ctx, p.name, headStart)
 	if err != nil {
 		p.finish(r, nil)
 		return
@@ -769,6 +772,7 @@ type Status struct {
 	Image        string                            `json:"image"`
 	ScaleSetID   int                               `json:"scale_set_id"`
 	MaxRunners   int                               `json:"max_runners"`
+	HeadStart    string                            `json:"head_start,omitempty"`
 	Listening    bool                              `json:"listening"`
 	Draining     bool                              `json:"draining"`
 	Failures     int                               `json:"consecutive_failures"`
@@ -798,6 +802,9 @@ func (p *Pool) Snapshot() Status {
 		Name: p.o.Pool.Name, Image: p.o.Pool.Image, ScaleSetID: p.o.ScaleSetID,
 		MaxRunners: p.o.Pool.MaxRunners, Listening: p.lis != nil, Draining: p.draining,
 		Failures: p.failures, LastError: p.lastErr, Runners: []RunnerStatus{},
+	}
+	if d := p.o.Pool.HeadStart.Duration; d > 0 {
+		st.HeadStart = d.String()
 	}
 	if t := p.backoffUntil; time.Now().Before(t) {
 		st.BackoffUntil = &t

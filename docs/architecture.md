@@ -37,7 +37,7 @@ Non-goals:
    |   (one scale set each)           (one scale set each)        |
    |              \                     /                         |
    |               v                   v                          |
-   |          host scheduler: 2 slots, first come, first served   |
+   |          host scheduler: 2 slots, first come, first served(*)|
    |                          |                                   |
    |                          v                                   |
    |   per runner: tart clone -> tart run -> SSH -> run.sh -> delete
@@ -64,7 +64,7 @@ scheduler** that hands out the two VM slots.
 | `internal/gitsync` | Keeps a checkout of the recipes branch with `git` |
 | `internal/builder` | Builds one image from a recipe and seals it |
 | `internal/pool` | One scale set: listener, scaling decisions, runner lifecycle |
-| `internal/scheduler` | Host-wide VM slots, FIFO queue (holds first), VMs started by others |
+| `internal/scheduler` | Host-wide VM slots, their queue (holds first, then FIFO with head starts), VMs started by others |
 | `internal/machine` | Boots a VM ready for a runner and destroys it |
 | `internal/vm` | Thin wrapper around the `tart` CLI |
 | `internal/guest` | SSH into a VM; starts the runner |
@@ -153,6 +153,18 @@ The scheduler keeps that cap across all pools:
 - Requests from every pool wait in one first-come, first-served queue.
 - A freed slot goes to the request that has waited longest, whatever its
   pool.
+- (*) A pool with a `head_start` is queued as if its requests had arrived that
+  much earlier: the queue is ordered by arrival minus head start. So such a
+  request passes those that arrived less than the head start before it, and
+  none that has waited longer. That is also the guard against starving: only
+  what arrives within one head start after a request can pass it, however busy
+  the favoured pool is. Requests with the same head start keep their order of
+  arrival, so without any `head_start` the queue is plain first come, first
+  served. Slots in use are never taken away. Image builds have no head start,
+  and a [hold](#holding-a-slot-for-another-vm) stays ahead of any.
+- A pool asks for at most `max_runners` slots at a time. Its further jobs join
+  the queue only when one of its VMs is done, so a pool with many jobs does
+  not fill the queue ahead of the others.
 - Running Tart VMs that are not tasuki's (for example, one you started by
   hand) take capacity too. tasuki counts them every 15 seconds, but it can
   only see the VMs of its own user (`tart list`).
@@ -173,8 +185,8 @@ start. `tasuki hold` keeps a slot for such a VM:
 sudo -u runner -H ~runner/.local/bin/tasuki hold -name lab -retry
 ```
 
-- The request waits ahead of every waiting job, even ones that came earlier,
-  but behind earlier holds. It never takes a slot away from a running job: it gets the
+- The request waits ahead of every waiting job, even ones that came earlier
+  or have a `head_start`, but behind earlier holds. It never takes a slot away from a running job: it gets the
   next one that is freed.
 - `held slot N` on stdout says the slot is held; start the VM then. The hold
   lasts as long as the command runs, and ends when its stdin reaches end of

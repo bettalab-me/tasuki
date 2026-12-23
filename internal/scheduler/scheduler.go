@@ -3,13 +3,19 @@
 // The host can run only a few macOS VMs at once. Every pool asks the
 // scheduler for a slot before it boots a VM and gives the slot back after the
 // VM is deleted. Requests are served first come, first served, so a busy pool
-// cannot starve another one. A request made with AcquireFirst (a slot held
-// for someone else's VM, see `tasuki hold`) goes ahead of the others.
+// cannot starve another one. A pool may have a head start: its requests are
+// queued as if they had arrived that much earlier. A request is passed only
+// by those that arrive within the head start after it, so this starves
+// nobody either.
+//
+// A request made with AcquireFirst (a slot held for someone else's VM, see
+// `tasuki hold`) goes ahead of all the others, whatever their head start.
 package scheduler
 
 import (
 	"context"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 )
@@ -33,8 +39,9 @@ type Scheduler struct {
 type waiter struct {
 	owner string
 	since time.Time
-	first bool     // queued with AcquireFirst
-	ch    chan int // receives the granted slot ID
+	first bool      // queued with AcquireFirst: ahead of all that are not
+	rank  time.Time // since minus the head start: the order among the others
+	ch    chan int  // receives the granted slot ID
 }
 
 // Slot is a granted VM slot. Release it exactly once (extra calls are no-ops).
@@ -55,29 +62,45 @@ func New(max int, foreign ForeignCounter, log *slog.Logger) *Scheduler {
 // Acquire waits for a free slot, in arrival order. It returns ctx.Err() if
 // ctx ends first.
 func (s *Scheduler) Acquire(ctx context.Context, owner string) (*Slot, error) {
-	return s.acquire(ctx, owner, false)
+	return s.acquire(ctx, owner, false, 0)
+}
+
+// AcquireAhead is Acquire with a head start: the request is queued as if it
+// had arrived headStart earlier. It passes the requests that arrived less
+// than headStart before it, and none that has waited longer. It never takes a
+// slot that is in use.
+func (s *Scheduler) AcquireAhead(ctx context.Context, owner string, headStart time.Duration) (*Slot, error) {
+	return s.acquire(ctx, owner, false, headStart)
 }
 
 // AcquireFirst is Acquire, except that the request waits ahead of every
-// request made with Acquire (and behind earlier AcquireFirst requests). It
-// does not take a slot away from anyone: it gets the next one that is freed.
+// request made with Acquire or AcquireAhead (and behind earlier AcquireFirst
+// requests). It does not take a slot away from anyone: it gets the next one
+// that is freed.
 func (s *Scheduler) AcquireFirst(ctx context.Context, owner string) (*Slot, error) {
-	return s.acquire(ctx, owner, true)
+	return s.acquire(ctx, owner, true, 0)
 }
 
-func (s *Scheduler) acquire(ctx context.Context, owner string, first bool) (*Slot, error) {
-	w := &waiter{owner: owner, since: time.Now(), first: first, ch: make(chan int, 1)}
-	s.mu.Lock()
-	i := len(s.queue)
-	if first {
-		i = 0
-		for i < len(s.queue) && s.queue[i].first {
-			i++
-		}
+// before reports whether w is served before v, which was queued earlier.
+func (w *waiter) before(v *waiter) bool {
+	if w.first != v.first {
+		return w.first
 	}
-	s.queue = append(s.queue, nil)
-	copy(s.queue[i+1:], s.queue[i:])
-	s.queue[i] = w
+	return w.rank.Before(v.rank)
+}
+
+func (s *Scheduler) acquire(ctx context.Context, owner string, first bool, headStart time.Duration) (*Slot, error) {
+	w := &waiter{owner: owner, first: first, ch: make(chan int, 1)}
+	s.mu.Lock()
+	// The time is read under the lock, so that requests with the same head
+	// start (none, by default) keep the order in which they got here.
+	w.since = time.Now()
+	w.rank = w.since.Add(-headStart)
+	i := len(s.queue)
+	for i > 0 && w.before(s.queue[i-1]) {
+		i--
+	}
+	s.queue = slices.Insert(s.queue, i, w)
 	s.grantLocked()
 	s.mu.Unlock()
 
@@ -178,7 +201,7 @@ type Status struct {
 	Max     int       `json:"max"`
 	Held    []int     `json:"held"`
 	Foreign int       `json:"foreign"`
-	Waiting []Waiting `json:"waiting"`
+	Waiting []Waiting `json:"waiting"` // the next to be served first
 }
 
 // Waiting is one queued slot request.

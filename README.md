@@ -14,7 +14,7 @@ VMs on a single Apple Silicon Mac, using GitHub's official
   image itself and creates the pool; pushing a change rebuilds it.
 - A host-wide cap keeps the number of concurrent macOS VMs within Apple's
   limit of 2. Requests from all pools wait in one first-come, first-served
-  queue.
+  queue, in which a pool may have a [head start](#head-start).
 - It runs as a LaunchDaemon under an unprivileged user. Nobody has to log in,
   and nothing listens on the network: it only makes outbound HTTPS requests
   (long polling).
@@ -162,6 +162,33 @@ Fetching uses `git`. For a private repository, give tasuki a read-only
 use and kept in `state_dir/known_hosts` (`tasuki check` also records it
 there). See the `[recipes]` section of
 [examples/config.toml](examples/config.toml).
+
+## Head start
+
+By default every pool waits in the same queue, first come, first served. To
+have one pool's jobs start sooner, give it a head start: its requests are
+queued as if they had arrived that much earlier.
+
+```toml
+[[pool]]
+name = "macos-26-xcode-26.6"
+head_start = "15m"
+
+[recipes.head_start]      # for pools made from recipes, by recipe name
+"app-foo" = "15m"
+```
+
+A request is passed only by those that arrive within the head start after
+it, so the other pools' jobs still get their turn. A job that runs is never
+stopped for one with a head start: that one waits for the next VM to end. A
+slot asked for with `tasuki hold` still comes before any job. The
+longest head start is `2h`. Recipes cannot set it themselves (it is not a key
+of `recipe.toml`), so that who may write a recipe cannot put their own jobs
+first; and changing it builds no image again. `tasuki status` shows it.
+
+tasuki reads it when it starts. A version of tasuki without head starts
+refuses to start with these keys in its configuration: update tasuki first,
+then add them, and take them out before going back.
 
 ## Setup
 

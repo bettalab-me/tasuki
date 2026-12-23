@@ -60,6 +60,9 @@ max_runners = 2             # default: host.max_macos_vms
 min_idle = 0                # VMs kept booted and waiting for jobs; with several
                             # pools the sum must stay below max_macos_vms
 max_job_duration = "6h"     # the VM is stopped 15 minutes after this
+# head_start = "15m"        # queue for a VM as if having asked 15 minutes
+                            # earlier than it did (default 0, at most 2h; see
+                            # "Head start" in the README)
 # labels = ["xcode-26"]     # extra runs-on labels
 
   # Optional: share a host directory into the VM. macOS guests see it at
@@ -93,3 +96,7 @@ memory_gb = 8
 # [recipes.bases]
 # "xcode-26.6" = "xcode-26.6"
 # "xcode-16.4" = "xcode-16.4"
+#
+# # head_start of pools made from recipes, by recipe name.
+# [recipes.head_start]
+# "app-foo" = "15m"

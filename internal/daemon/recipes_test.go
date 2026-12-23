@@ -226,6 +226,42 @@ func TestRecipeGetsPoolAndImage(t *testing.T) {
 	}
 }
 
+func TestHeadStartComesFromTheHostsConfig(t *testing.T) {
+	w := newWorld(t)
+	w.m.cfg.HeadStart = map[string]config.Duration{
+		"app-foo": {Duration: 15 * time.Minute},
+		"no-such": {Duration: time.Hour},
+	}
+	w.recipe("app-foo", "base = \"xcode-26.6\"\n", "echo hi")
+	w.recipe("app-bar", "base = \"xcode-26.6\"\n", "echo hi")
+	w.recipe("app-pushy", "base = \"xcode-26.6\"\nhead_start = \"1h\"\n", "echo hi")
+	w.tick()
+	w.tick()
+	for name, want := range map[string]time.Duration{"app-foo": 15 * time.Minute, "app-bar": 0} {
+		if p := w.pools[name]; p == nil || p.pc.HeadStart.Duration != want {
+			t.Errorf("%s: %+v, want a head start of %s", name, p, want)
+		}
+	}
+	if w.pools["app-pushy"] != nil {
+		t.Error("a recipe gave itself a head start")
+	}
+
+	// The image does not depend on it: a restart with another one builds
+	// nothing.
+	w2 := newWorld(t)
+	w2.dir = w.dir
+	for name := range w.vms {
+		w2.vms[name] = vm.Info{Name: name, Source: "local"}
+	}
+	w2.tick()
+	if n := w2.buildCount(); n != 0 {
+		t.Errorf("%d images built again for another head start", n)
+	}
+	if p := w2.pools["app-foo"]; p == nil || p.pc.HeadStart.Duration != 0 {
+		t.Errorf("app-foo: %+v, want no head start", p)
+	}
+}
+
 func TestRestartUsesTheBuiltImage(t *testing.T) {
 	w := newWorld(t)
 	w.recipe("app-foo", "base = \"xcode-26.6\"\n", "echo hi")

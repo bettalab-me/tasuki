@@ -743,3 +743,46 @@ func TestImageIsReadWhenTheSlotIsGranted(t *testing.T) {
 		t.Errorf("booted image %q, want the image set while waiting", m.spec.Image)
 	}
 }
+
+func TestHeadStartPassesWhatCameShortlyBefore(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		head time.Duration
+		want string
+	}{
+		{"without a head start, first come, first served", 0, "first"},
+		{"with one", time.Hour, "second"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sched := scheduler.New(1, nil, nil)
+			held, err := sched.Acquire(context.Background(), "someone else")
+			if err != nil {
+				t.Fatal(err)
+			}
+			l := newLauncher()
+			first := newTestPool(t, "first", sched, l, &fakeAPI{}, func(o *Options) { o.Pool.Image = "first" })
+			second := newTestPool(t, "second", sched, l, &fakeAPI{}, func(o *Options) {
+				o.Pool.Image = "second"
+				o.Pool.HeadStart = config.Duration{Duration: tc.head}
+			})
+			scale(t, first, stats(1))
+			eventually(t, "the first pool waits", func() bool { return len(sched.Snapshot().Waiting) == 1 })
+			scale(t, second, stats(1))
+			eventually(t, "both pools wait", func() bool { return len(sched.Snapshot().Waiting) == 2 })
+			if len(l.booted) != 0 {
+				t.Fatal("a VM was started while the slot was in use")
+			}
+			held.Release()
+			if m := waitBoot(t, l); m.spec.Image != tc.want {
+				t.Errorf("the VM of the %s pool came first, want the %s", m.spec.Image, tc.want)
+			}
+			want := ""
+			if tc.head > 0 {
+				want = tc.head.String()
+			}
+			if got := second.Snapshot().HeadStart; got != want {
+				t.Errorf("status says a head start of %q, want %q", got, want)
+			}
+		})
+	}
+}
