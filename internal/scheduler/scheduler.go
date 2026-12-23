@@ -3,12 +3,16 @@
 // The host can run only a few macOS VMs at once. Every pool asks the
 // scheduler for a slot before it boots a VM and gives the slot back after the
 // VM is deleted. Requests are served first come, first served, so a busy pool
-// cannot starve another one.
+// cannot starve another one. A pool may have a head start: its requests are
+// queued as if they had arrived that much earlier. A request is passed only
+// by those that arrive within the head start after it, so this starves
+// nobody either.
 package scheduler
 
 import (
 	"context"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 )
@@ -32,7 +36,8 @@ type Scheduler struct {
 type waiter struct {
 	owner string
 	since time.Time
-	ch    chan int // receives the granted slot ID
+	rank  time.Time // since minus the head start: the queue's order
+	ch    chan int  // receives the granted slot ID
 }
 
 // Slot is a granted VM slot. Release it exactly once (extra calls are no-ops).
@@ -53,9 +58,25 @@ func New(max int, foreign ForeignCounter, log *slog.Logger) *Scheduler {
 // Acquire waits for a free slot, in arrival order. It returns ctx.Err() if
 // ctx ends first.
 func (s *Scheduler) Acquire(ctx context.Context, owner string) (*Slot, error) {
-	w := &waiter{owner: owner, since: time.Now(), ch: make(chan int, 1)}
+	return s.AcquireAhead(ctx, owner, 0)
+}
+
+// AcquireAhead is Acquire with a head start: the request is queued as if it
+// had arrived headStart earlier. It passes the requests that arrived less
+// than headStart before it, and none that has waited longer. It never takes a
+// slot that is in use.
+func (s *Scheduler) AcquireAhead(ctx context.Context, owner string, headStart time.Duration) (*Slot, error) {
+	w := &waiter{owner: owner, ch: make(chan int, 1)}
 	s.mu.Lock()
-	s.queue = append(s.queue, w)
+	// The time is read under the lock, so that requests with the same head
+	// start (none, by default) keep the order in which they got here.
+	w.since = time.Now()
+	w.rank = w.since.Add(-headStart)
+	i := len(s.queue)
+	for i > 0 && s.queue[i-1].rank.After(w.rank) {
+		i--
+	}
+	s.queue = slices.Insert(s.queue, i, w)
 	s.grantLocked()
 	s.mu.Unlock()
 
@@ -156,7 +177,7 @@ type Status struct {
 	Max     int       `json:"max"`
 	Held    []int     `json:"held"`
 	Foreign int       `json:"foreign"`
-	Waiting []Waiting `json:"waiting"`
+	Waiting []Waiting `json:"waiting"` // the next to be served first
 }
 
 // Waiting is one queued slot request.

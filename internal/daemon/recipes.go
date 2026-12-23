@@ -486,6 +486,7 @@ func (m *recipeManager) poolConfig(r *recipe.Recipe, image string) config.Pool {
 		MemoryGB:       r.MemoryGB,
 		MaxRunners:     m.host.MaxMacOSVMs,
 		MaxJobDuration: config.Duration{Duration: 6 * time.Hour},
+		HeadStart:      m.cfg.HeadStart[r.Name],
 	}
 	if r.MaxRunners > 0 && r.MaxRunners < pc.MaxRunners {
 		pc.MaxRunners = r.MaxRunners
