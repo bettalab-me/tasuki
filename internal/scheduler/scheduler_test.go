@@ -362,3 +362,80 @@ func TestHoldGoesAheadOfHeadStarts(t *testing.T) {
 		}
 	})
 }
+
+// Holds that come and go leave the jobs' order among themselves as it is
+// without them: by arrival minus head start.
+func TestHoldsLeaveTheJobsOrderAlone(t *testing.T) {
+	type request struct {
+		owner string
+		hold  bool
+		rank  time.Time
+		stop  context.CancelFunc
+	}
+	for seed := range uint64(20) {
+		synctest.Test(t, func(t *testing.T) {
+			rnd := rand.New(rand.NewPCG(seed, 3))
+			s := New(1, nil, nil)
+			running, _ := s.Acquire(context.Background(), "running")
+			var waiting []request // in order of arrival
+			var served []string
+			// The order wanted, written down another way than the scheduler's.
+			order := func() []string {
+				var holds, jobs []request
+				for _, r := range waiting {
+					if r.hold {
+						holds = append(holds, r)
+					} else {
+						jobs = append(jobs, r)
+					}
+				}
+				slices.SortStableFunc(jobs, func(a, b request) int { return a.rank.Compare(b.rank) })
+				out := []string{}
+				for _, r := range append(holds, jobs...) {
+					out = append(out, r.owner)
+				}
+				return out
+			}
+			for i := range 80 {
+				ctx, cancel := context.WithCancel(context.Background())
+				t.Cleanup(cancel)
+				r := request{owner: strconv.Itoa(i), hold: rnd.IntN(4) == 0, stop: cancel}
+				head := []time.Duration{0, 5 * time.Minute, 15 * time.Minute}[rnd.IntN(3)]
+				r.rank = time.Now().Add(-head)
+				go func() {
+					var sl *Slot
+					var err error
+					if r.hold {
+						sl, err = s.AcquireFirst(ctx, r.owner)
+					} else {
+						sl, err = s.AcquireAhead(ctx, r.owner, head)
+					}
+					if err == nil {
+						served = append(served, r.owner)
+						sl.Release()
+					}
+				}()
+				synctest.Wait()
+				waiting = append(waiting, r)
+				if rnd.IntN(3) > 0 { // else: the next one at the same instant
+					time.Sleep(time.Duration(rnd.IntN(600)) * time.Second)
+				}
+				if rnd.IntN(4) == 0 {
+					gone := rnd.IntN(len(waiting))
+					waiting[gone].stop()
+					synctest.Wait()
+					waiting = slices.Delete(waiting, gone, gone+1)
+				}
+				if got, want := queued(s), order(); !slices.Equal(got, want) {
+					t.Fatalf("seed %d: queue %v, want %v", seed, got, want)
+				}
+			}
+			want := order()
+			running.Release()
+			synctest.Wait()
+			if !slices.Equal(served, want) {
+				t.Fatalf("seed %d: served %v, want %v", seed, served, want)
+			}
+		})
+	}
+}

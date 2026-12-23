@@ -180,7 +180,8 @@ head_start = "15m"
 
 A request is passed only by those that arrive within the head start after
 it, so the other pools' jobs still get their turn. A job that runs is never
-stopped for one with a head start: that one waits for the next VM to end. The
+stopped for one with a head start: that one waits for the next VM to end. A
+slot asked for with `tasuki hold` still comes before any job. The
 longest head start is `2h`. Recipes cannot set it themselves (it is not a key
 of `recipe.toml`), so that who may write a recipe cannot put their own jobs
 first; and changing it builds no image again. `tasuki status` shows it.

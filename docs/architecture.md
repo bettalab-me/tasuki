@@ -153,7 +153,8 @@ The scheduler keeps that cap across all pools:
   what arrives within one head start after a request can pass it, however busy
   the favoured pool is. Requests with the same head start keep their order of
   arrival, so without any `head_start` the queue is plain first come, first
-  served. Slots in use are never taken away. Image builds have no head start.
+  served. Slots in use are never taken away. Image builds have no head start,
+  and a [hold](#holding-a-slot-for-another-vm) stays ahead of any.
 - A pool asks for at most `max_runners` slots at a time. Its further jobs join
   the queue only when one of its VMs is done, so a pool with many jobs does
   not fill the queue ahead of the others.
