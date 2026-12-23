@@ -54,8 +54,16 @@ func NewTart(path string) *Tart {
 // Path is the tart binary in use.
 func (t *Tart) Path() string { return t.path }
 
+// Where FindTart looks when tart is not in $PATH. A LaunchDaemon's $PATH has
+// only the system directories, so Homebrew's and mise's are named here.
+var (
+	misePaths = []string{"mise", "/usr/local/bin/mise"}
+	brewPaths = []string{"/opt/homebrew/bin/tart", "/usr/local/bin/tart"}
+)
+
 // FindTart resolves the tart binary: the configured path, then $PATH, then
-// `mise which tart` (mise from $PATH or /usr/local/bin/mise).
+// `mise which tart` (mise from $PATH or /usr/local/bin/mise), then where
+// Homebrew installs it.
 func FindTart(configured string) (string, error) {
 	if configured != "" {
 		if _, err := os.Stat(configured); err != nil {
@@ -66,7 +74,7 @@ func FindTart(configured string) (string, error) {
 	if p, err := exec.LookPath("tart"); err == nil {
 		return p, nil
 	}
-	for _, mise := range []string{"mise", "/usr/local/bin/mise"} {
+	for _, mise := range misePaths {
 		m, err := exec.LookPath(mise)
 		if err != nil {
 			continue
@@ -78,7 +86,12 @@ func FindTart(configured string) (string, error) {
 			return p, nil
 		}
 	}
-	return "", errors.New("tart not found: set host.tart_path, or install it with mise")
+	for _, brew := range brewPaths {
+		if p, err := exec.LookPath(brew); err == nil {
+			return p, nil
+		}
+	}
+	return "", errors.New("tart not found: install it (https://tart.run/quick-start/) or set host.tart_path")
 }
 
 func (t *Tart) run(ctx context.Context, args ...string) (string, error) {

@@ -23,6 +23,7 @@ home=$(dscl . -read "/Users/${user}" NFSHomeDirectory | awk '{print $2}')
 bin="${home}/.local/bin/tasuki"
 config="${home}/.config/tasuki/config.toml"
 logdir="${home}/Library/Logs/tasuki"
+daemon_path=/usr/bin:/bin:/usr/sbin:/sbin
 cd /
 
 stop_daemon() {
@@ -37,7 +38,8 @@ install)
   [[ -x $bin ]] || { echo "missing ${bin}: run scripts/install-binary.sh first" >&2; exit 1; }
   [[ -f $config ]] || { echo "missing ${config}" >&2; exit 1; }
   echo "== tasuki check (as ${user})"
-  sudo -u "$user" -H "$bin" check -config "$config" || { echo "tasuki check failed; fix that first" >&2; exit 1; }
+  # With the daemon's PATH, so that what check finds, the daemon finds too.
+  sudo -u "$user" -H /usr/bin/env PATH="$daemon_path" "$bin" check -config "$config" || { echo "tasuki check failed; fix that first" >&2; exit 1; }
 
   install -d -o "$user" -g staff -m 750 "$logdir"
   tmp=$(mktemp -t tasuki-plist)
@@ -64,7 +66,7 @@ install)
     <key>HOME</key>
     <string>${home}</string>
     <key>PATH</key>
-    <string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <string>${daemon_path}</string>
   </dict>
   <key>WorkingDirectory</key>
   <string>${home}</string>
