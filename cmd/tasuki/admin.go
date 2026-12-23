@@ -63,7 +63,16 @@ func printStatus(st *control.Status) {
 	if st.Scheduler.Foreign > 0 {
 		fmt.Printf(", %d taken by other VMs", st.Scheduler.Foreign)
 	}
-	fmt.Printf(", %d waiting; disk: %d GB free (minimum %d GB)\n\n", len(st.Scheduler.Waiting), st.DiskFreeGB, st.MinFreeGB)
+	fmt.Printf(", %d waiting; disk: %d GB free (minimum %d GB)\n", len(st.Scheduler.Waiting), st.DiskFreeGB, st.MinFreeGB)
+	for _, h := range st.Holds {
+		fmt.Printf("held for %q: slot %d, for %s\n", h.Name, h.Slot, age(now, h.Since))
+	}
+	for _, wt := range st.Scheduler.Waiting {
+		if name, ok := strings.CutPrefix(wt.Owner, "hold:"); ok {
+			fmt.Printf("waiting to hold for %q: %s (ahead of jobs)\n", name, age(now, wt.Since))
+		}
+	}
+	fmt.Println()
 
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	var errs []string

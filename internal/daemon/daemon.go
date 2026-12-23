@@ -61,6 +61,7 @@ type daemon struct {
 
 	mu       sync.Mutex
 	draining bool
+	holds    []*control.Hold // slots kept for VMs tasuki does not run
 }
 
 // Run serves all pools until ctx ends, then deletes every runner VM.
@@ -382,9 +383,44 @@ func (d *daemon) SetDraining(on bool) {
 	}
 }
 
+// Hold implements control.Daemon. A hold is not affected by draining: it
+// starts no VM of tasuki's.
+func (d *daemon) Hold(ctx context.Context, name string) (int, func(), error) {
+	sl, err := d.sched.AcquireFirst(ctx, "hold:"+name)
+	if err != nil {
+		return 0, nil, err
+	}
+	h := &control.Hold{Name: name, Slot: sl.ID, Since: time.Now()}
+	d.mu.Lock()
+	d.holds = append(d.holds, h)
+	d.mu.Unlock()
+	d.log.Info("slot held for a VM outside tasuki", "hold", name, "slot", sl.ID)
+	var once sync.Once
+	return sl.ID, func() {
+		once.Do(func() {
+			d.mu.Lock()
+			for i, x := range d.holds {
+				if x == h {
+					d.holds = append(d.holds[:i], d.holds[i+1:]...)
+					break
+				}
+			}
+			sl.Release() // under d.mu, so Status sees both changes at once
+			d.mu.Unlock()
+			d.log.Info("held slot released", "hold", name, "slot", sl.ID,
+				"held_for", time.Since(h.Since).Round(time.Second).String())
+		})
+	}, nil
+}
+
 func (d *daemon) Status() control.Status {
 	d.mu.Lock()
 	draining := d.draining
+	holds := make([]control.Hold, 0, len(d.holds))
+	for _, h := range d.holds {
+		holds = append(holds, *h)
+	}
+	sched := d.sched.Snapshot()
 	d.mu.Unlock()
 	st := control.Status{
 		Version:     d.version,
@@ -392,13 +428,14 @@ func (d *daemon) Status() control.Status {
 		StartedAt:   d.started,
 		Draining:    draining,
 		MinFreeGB:   d.cfg.Host.MinFreeDiskGB,
-		Scheduler:   d.sched.Snapshot(),
+		Scheduler:   sched,
+		Holds:       holds,
 		GeneratedAt: time.Now(),
 	}
 	if free, err := vm.FreeBytes(); err == nil {
 		st.DiskFreeGB = int(free >> 30)
 	}
-	st.RunningVMs = len(st.Scheduler.Held)
+	st.RunningVMs = max(0, len(st.Scheduler.Held)-len(holds))
 	for _, p := range d.pools {
 		st.Pools = append(st.Pools, p.Snapshot())
 	}

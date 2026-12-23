@@ -7,6 +7,9 @@
 // queued as if they had arrived that much earlier. A request is passed only
 // by those that arrive within the head start after it, so this starves
 // nobody either.
+//
+// A request made with AcquireFirst (a slot held for someone else's VM, see
+// `tasuki hold`) goes ahead of all the others, whatever their head start.
 package scheduler
 
 import (
@@ -36,7 +39,8 @@ type Scheduler struct {
 type waiter struct {
 	owner string
 	since time.Time
-	rank  time.Time // since minus the head start: the queue's order
+	first bool      // queued with AcquireFirst: ahead of all that are not
+	rank  time.Time // since minus the head start: the order among the others
 	ch    chan int  // receives the granted slot ID
 }
 
@@ -58,7 +62,7 @@ func New(max int, foreign ForeignCounter, log *slog.Logger) *Scheduler {
 // Acquire waits for a free slot, in arrival order. It returns ctx.Err() if
 // ctx ends first.
 func (s *Scheduler) Acquire(ctx context.Context, owner string) (*Slot, error) {
-	return s.AcquireAhead(ctx, owner, 0)
+	return s.acquire(ctx, owner, false, 0)
 }
 
 // AcquireAhead is Acquire with a head start: the request is queued as if it
@@ -66,14 +70,34 @@ func (s *Scheduler) Acquire(ctx context.Context, owner string) (*Slot, error) {
 // than headStart before it, and none that has waited longer. It never takes a
 // slot that is in use.
 func (s *Scheduler) AcquireAhead(ctx context.Context, owner string, headStart time.Duration) (*Slot, error) {
-	w := &waiter{owner: owner, ch: make(chan int, 1)}
+	return s.acquire(ctx, owner, false, headStart)
+}
+
+// AcquireFirst is Acquire, except that the request waits ahead of every
+// request made with Acquire or AcquireAhead (and behind earlier AcquireFirst
+// requests). It does not take a slot away from anyone: it gets the next one
+// that is freed.
+func (s *Scheduler) AcquireFirst(ctx context.Context, owner string) (*Slot, error) {
+	return s.acquire(ctx, owner, true, 0)
+}
+
+// before reports whether w is served before v, which was queued earlier.
+func (w *waiter) before(v *waiter) bool {
+	if w.first != v.first {
+		return w.first
+	}
+	return w.rank.Before(v.rank)
+}
+
+func (s *Scheduler) acquire(ctx context.Context, owner string, first bool, headStart time.Duration) (*Slot, error) {
+	w := &waiter{owner: owner, first: first, ch: make(chan int, 1)}
 	s.mu.Lock()
 	// The time is read under the lock, so that requests with the same head
 	// start (none, by default) keep the order in which they got here.
 	w.since = time.Now()
 	w.rank = w.since.Add(-headStart)
 	i := len(s.queue)
-	for i > 0 && s.queue[i-1].rank.After(w.rank) {
+	for i > 0 && w.before(s.queue[i-1]) {
 		i--
 	}
 	s.queue = slices.Insert(s.queue, i, w)

@@ -37,7 +37,8 @@ echo "installed ${dest_dir}/tasuki"
 if [[ ${1:-} == --restart ]]; then
   # SIGTERM makes tasuki stop its VMs and exit; launchd (KeepAlive) starts
   # the new binary. Use `tasuki drain -wait` first to let jobs finish.
-  if pid=$(sudo -n -u "$user" -H pgrep -x -u "$user" tasuki); then
+  # Only the daemon: a `tasuki hold` of the same user must keep running.
+  if pid=$(sudo -n -u "$user" -H pgrep -u "$user" -f "^$dest_dir/tasuki run( |\$)"); then
     sudo -n -u "$user" -H kill -TERM $pid
     echo "sent SIGTERM to tasuki (pid $pid); waiting for launchd to start the new binary"
     # Right after an update, macOS may refuse the first start (the launch

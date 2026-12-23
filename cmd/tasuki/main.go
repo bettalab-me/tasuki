@@ -44,6 +44,9 @@ Usage:
   tasuki status   [-config FILE] [-json]  show pools, VMs and slots of the running tasuki
   tasuki drain    [-config FILE] [-wait]  stop starting new VMs; running jobs finish
   tasuki resume   [-config FILE]          start VMs again after drain
+  tasuki hold     [-config FILE] [-name NAME] [-retry]
+                                          keep a slot for a VM tasuki does not run,
+                                          until stdin closes or Ctrl-C
   tasuki check    [-config FILE]          check configuration, GitHub, Tart, images and disk
   tasuki cleanup  [-config FILE]          delete leftover VMs (only while tasuki is stopped)
   tasuki version
@@ -67,6 +70,8 @@ func main() {
 		err = cmdDrain(args)
 	case "resume":
 		err = cmdResume(args)
+	case "hold":
+		err = cmdHold(args)
 	case "check":
 		err = cmdCheck(args)
 	case "cleanup":
