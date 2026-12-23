@@ -1,0 +1,8 @@
+# An example recipe; docs/recipes.md describes every key. The pool, and the
+# value for `runs-on:`, is the directory's name: app-foo.
+base = "xcode-26.6"       # a name under [recipes.bases] in tasuki's config.toml
+cpu = 4                   # default: the base image's setting
+memory_gb = 8             # default: the base image's setting
+max_runners = 1           # default: host.max_macos_vms
+max_job_duration = "2h"   # default: 6h
+setup_timeout = "30m"     # default, and limit: recipes.max_build_time

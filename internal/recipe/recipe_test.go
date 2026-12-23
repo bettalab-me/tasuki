@@ -6,6 +6,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -170,5 +172,39 @@ func TestHardLinksAreRefused(t *testing.T) {
 	}
 	if _, err := Load(dir); err == nil || !strings.Contains(err.Error(), "hard links") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestExampleRecipes(t *testing.T) {
+	recipes, bad, err := Scan("../../examples/recipes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recipes) == 0 || len(bad) > 0 {
+		t.Errorf("%d good recipes, bad: %v", len(recipes), bad)
+	}
+}
+
+// TestSpecIsDocumented makes sure that docs/recipes.md lists every key of
+// recipe.toml, and no others.
+func TestSpecIsDocumented(t *testing.T) {
+	b, err := os.ReadFile("../../docs/recipes.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed := map[string]bool{}
+	for _, m := range regexp.MustCompile("(?m)^\\| `([a-z_]+)` \\|").FindAllStringSubmatch(string(b), -1) {
+		listed[m[1]] = true
+	}
+	typ := reflect.TypeFor[spec]()
+	for i := range typ.NumField() {
+		key := typ.Field(i).Tag.Get("toml")
+		if !listed[key] {
+			t.Errorf("key %s is not in docs/recipes.md", key)
+		}
+		delete(listed, key)
+	}
+	for key := range listed {
+		t.Errorf("docs/recipes.md lists %s, which does not exist", key)
 	}
 }
